@@ -1,0 +1,412 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+Факультет комп'ютерних наук
+Кафедра програмної інженерії
+
+ЗВІТ
+до практичного завдання №1
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+на тему: «Правила оформлення програмного коду мовою Java»
+
+Виконала: ст. гр. ПЗПІ-24-7 Османова А. Д.
+Перевірив: старший викладач кафедри програмної інженерії Сокорчук І. П.
+
+Харків 2026
+
+1 ІСТОРІЯ ЗМІН
+№ | Дата | Версія звіту | Опис змін та виправлень
+1 | 09.12.2026 | 0.1 | Створення звіту
+
+2 ЗАВДАННЯ
+Метою практичного завдання №1 є дослідження та систематизація сучасних стандартів і рекомендацій щодо оформлення програмного коду мовою Java, а також практична демонстрація їх застосування на власних прикладах коду з перевіркою збереження функціональної поведінки.
+У межах роботи необхідно розглянути правила організації проєкту, пакетів, імпортів і класів, вимоги до форматування (відступи, дужки, довжина рядків), конвенції іменування та усунення магічних чисел, правила написання коментарів і документації Javadoc, підходи до обробки винятків, модульного тестування та автоматизованого контролю стилю коду в командній розробці. Результати роботи мають бути оформлені у вигляді презентації, звіту згідно з ДСТУ 3008:2015 та програмних файлів у репозиторії GitHub.
+
+3 ОПИС ВИКОНАНОЇ РОБОТИ
+
+3.1 Значення стандартів оформлення коду в екосистемі Java
+Програмний код промислових систем протягом життєвого циклу читається значно частіше, ніж створюється. Дотримання єдиного стилю кодування знижує когнітивне навантаження на розробників, прискорює процес взаємної перевірки коду (code review) і зменшує ймовірність виникнення дефектів під час модифікації логіки. В екосистемі Java базовими орієнтирами виступають Oracle Java Code Conventions та Google Java Style Guide, які формують єдині правила структуризації файлів, іменування, форматування та документування.
+
+3.2 Структура проєкту, пакетів, імпортів і класів
+Кожен вихідний файл мовою Java містить один публічний клас верхнього рівня, ім'я якого точно збігається з назвою файла. Імена пакетів записуються виключно малими латинськими літерами без підкреслень за схемою зворотного доменного імені. Однією з ключових вимог чистого коду Java є відмова від wildcard-імпортів виду import java.util.*: явний перелік імпортів робить залежності класу прозорими та запобігає неоднозначностям під час додавання нових бібліотек. Усередині класу рекомендується дотримуватися сталого порядку елементів: константи, поля, вкладені типи, конструктори, публічні методи та допоміжні приватні методи.
+
+3.3 Форматування: відступи, дужки та довжина рядків
+У стандарті Oracle Java Code Conventions застосовується відступ у 4 пробіли без символів табуляції (у Google Java Style Guide допускається 2 пробіли, але в межах одного проєкту відступ має бути єдиним). Для розміщення фігурних дужок використовується стиль K&R: відкриваюча дужка ставиться наприкінці рядка оголошення класу, методу або керівної конструкції, а закриваюча розташовується на окремому рядку. Обов'язковою практикою є використання фігурних дужок для всіх умовних операторів if, else та циклів навіть тоді, коли тіло складається з одного оператора. Довжина рядка обмежується 100 або 120 символами, що забезпечує зручне порівняння змін у системах контролю версій.
+
+3.4 Конвенції іменування та усунення магічних чисел
+Мова Java має суворі та загальноприйняті правила іменування ідентифікаторів: класи, інтерфейси та переліки записуються у стилі UpperCamelCase (наприклад, DoseAdherenceCalculator, AdherenceLevel); методи, локальні змінні та параметри записуються у стилі lowerCamelCase (calculateAdherencePercent, gracePeriodMinutes); константи з модифікаторами static final оформлюються у стилі UPPER_SNAKE_CASE (DEFAULT_GRACE_PERIOD_MINUTES). Булеві методи й поля отримують префікси is, has або can. Числові пороги та коефіцієнти (магічні числа) не повинні з'являтися безпосередньо у виразах: їх винесення в іменовані константи робить бізнес-правила самодокументованими та спрощує подальшу зміну параметрів.
+
+3.5 Коментарі, Javadoc, обробка винятків і тестування
+Коментарі в тілі методів доцільно використовувати для пояснення причин прийняття інженерного рішення або неочевидних інваріантів, уникаючи тривіальних коментарів, що переказують синтаксис. Усі публічні класи, конструктори та методи документуються блоками Javadoc із тегами @param, @return і @throws. Під час обробки винятків заборонено залишати порожні блоки catch, оскільки вони приховують збої та призводять до спотворення результатів. Натомість застосовується принцип ранньої валідації (fail-fast) із використанням Objects.requireNonNull та інформативних винятків IllegalArgumentException. Для перевірки коректності застосовуються модульні тести за схемою Arrange-Act-Assert із покриттям граничних значень і помилкових сценаріїв.
+
+3.6 Інструменти автоматичного контролю стилю коду Java
+Для стабільного підтримання якості коду в командній розробці використовуються автоматизовані інструменти статичного аналізу та форматування: Checkstyle контролює дотримання правил іменування, імпортів, відступів і наявності Javadoc; google-java-format та плагін Spotless автоматично приводять вихідні файли до єдиного вигляду; PMD і SpotBugs виявляють потенційні дефекти, порожні блоки catch і надмірну складність методів; SonarQube агрегує метрики технічного боргу та покриття тестами. Інтеграція цих перевірок у pre-commit хуки Git і конвеєри CI/CD унеможливлює потрапляння неоформленого коду до основної гілки.
+
+3.7 Аналіз практичних прикладів коду до та після оформлення
+Для практичної демонстрації правил оформлення створено задачу обчислення показника дотримання розкладу прийому ліків пацієнтом. Початковий варіант реалізації наведено у файлі DoseAdherenceBad.java (Додаток Б, підрозділ Б.1). У ньому спеціально зібрано типові порушення: wildcard-імпорт java.util.*, неінформативні скорочення (calc, d, t, x, getLvl), змішаний стиль дужок, відсутність пробілів навколо операторів, магічні числа (15, 50, 80, 100.0), порожній блок catch (Exception e) {} та використання нетипізованого масиву int[] замість предметної моделі.
+В оформленій версії DoseAdherenceCalculator.java (Додаток Б, підрозділ Б.2) застосовано всі розглянуті рекомендації: явні імпорти, іменовані константи, імутабельний клас-значення DoseEvent, перелік AdherenceLevel, повну документацію Javadoc, валідацію вхідних параметрів і декомпозицію на короткі приватні методи (countTimelyDoses, validateGracePeriod, roundToOneDecimal). Для підтвердження коректності та збереження поведінки розроблено набір із 8 модульних тестів у файлі DoseAdherenceCalculatorTest.java (Додаток Б, підрозділ Б.3), зокрема тест еквівалентності результатів до та після оформлення. Слайди підготовленої презентації наведено в Додатку А.
+
+4 ВИСНОВКИ
+У ході виконання практичного завдання №1 було досліджено стандарти оформлення програмного коду мовою Java (Oracle Java Code Conventions та Google Java Style Guide), визначено основні вимоги до структури класів, форматування, іменування, документування Javadoc, обробки винятків і тестування. На практичному прикладі розрахунку дотримання розкладу прийому ліків продемонстровано перетворення неоформленого коду (DoseAdherenceBad.java) на чисту, типізовану та документовану реалізацію (DoseAdherenceCalculator.java) із набором модульних тестів (DoseAdherenceCalculatorTest.java). Також проаналізовано інструменти автоматизованого контролю стилю та якості коду (Checkstyle, google-java-format, PMD, SpotBugs, SonarQube), використання яких у процесах CI/CD гарантує високу читабельність та підтримуваність програмного забезпечення.
+
+5 ВИКОРИСТАНІ ДЖЕРЕЛА
+1. Oracle Corporation. Code Conventions for the Java Programming Language. URL: https://www.oracle.com/java/technologies/javase/codeconventions-contents.html (дата звернення: 09.12.2026).
+2. Google. Google Java Style Guide. URL: https://google.github.io/styleguide/javaguide.html (дата звернення: 09.12.2026).
+3. Bloch J. Effective Java. 3rd ed. Boston: Addison-Wesley Professional, 2018. 416 p.
+4. Martin R. C. Clean Code: A Handbook of Agile Software Craftsmanship. Upper Saddle River: Prentice Hall, 2008. 464 p.
+5. Checkstyle: Static Code Analysis Tool for Java. Documentation. URL: https://checkstyle.org/ (дата звернення: 09.12.2026).
+6. SpotBugs Manual. URL: https://spotbugs.github.io/ (дата звернення: 09.12.2026).
+7. ДСТУ 3008:2015. Інформація та документація. Звіти у сфері науки і техніки. Структура та правила оформлювання. Київ: ДП «УкрНДНЦ», 2016. 26 с.
+
+ДОДАТОК А
+Слайди презентації
+[slide_01.png] Рисунок А.1 - Титульний слайд презентації
+[slide_02.png] Рисунок А.2 - Зміст доповіді
+[slide_03.png] Рисунок А.3 - Вступ: важливість правил оформлення коду Java
+[slide_04.png] Рисунок А.4 - Структура проєкту, пакетів, імпортів і класів
+[slide_05.png] Рисунок А.5 - Форматування коду: відступи, дужки та довжина рядків
+[slide_06.png] Рисунок А.6 - Конвенції іменування та усунення магічних чисел
+[slide_07.png] Рисунок А.7 - Коментарі та документування коду за стандартом Javadoc
+[slide_08.png] Рисунок А.8 - Обробка винятків, імутабельність і декомпозиція
+[slide_09.png] Рисунок А.9 - Приклад коду до оформлення (DoseAdherenceBad.java)
+[slide_10.png] Рисунок А.10 - Приклад коду після оформлення (DoseAdherenceCalculator.java)
+[slide_11.png] Рисунок А.11 - Модульне тестування та TDD у Java
+[slide_12.png] Рисунок А.12 - Інструменти автоматизації та статичного аналізу Java
+[slide_13.png] Рисунок А.13 - Висновки доповіді
+[slide_14.png] Рисунок А.14 - Список використаних джерел
+
+ДОДАТОК Б
+Програмний код
+
+Б.1 Початковий приклад програмного коду (до оформлення)
+GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Pract1/ark-pzpi-24-7-osmanova-alime-pract1/DoseAdherenceBad.java
+
+  1  import java.util.*;
+  2  
+  3  // Поганий приклад оформлення коду Java (до застосування правил стилю)
+  4  public class DoseAdherenceBad
+  5  {
+  6      public static double calc(List<int[]> d, int t)
+  7      {
+  8          int ok = 0; // лічильник
+  9          int n = 0;
+ 10          try {
+ 11          for(int i=0;i<d.size();i++){
+ 12              int[] x = d.get(i);
+ 13              n++; // збільшуємо n
+ 14              if(x[0]==1 && x[1]<=t) ok++;
+ 15          }
+ 16          } catch(Exception e) {}
+ 17          if(n==0) return 0;
+ 18          double r = (ok * 100.0) / n; // відсоток
+ 19          return Math.round(r * 10.0) / 10.0;
+ 20      }
+ 21  
+ 22      public static String getLvl(double p)
+ 23      {
+ 24          if(p>=80) return "HIGH";
+ 25          else if(p>=50) return "MODERATE";
+ 26          else return "LOW";
+ 27      }
+ 28  
+ 29      public static String rep(String u, List<int[]> d) {
+ 30          double p = calc(d, 15);
+ 31          return u + ": " + p + "% (" + getLvl(p) + ")";
+ 32      }
+ 33  }
+
+Б.2 Оформлений приклад програмного коду
+GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Pract1/ark-pzpi-24-7-osmanova-alime-pract1/DoseAdherenceCalculator.java
+
+  1  import java.util.List;
+  2  import java.util.Locale;
+  3  import java.util.Objects;
+  4  
+  5  /**
+  6   * Calculates medication schedule adherence metrics from recorded dose events.
+  7   *
+  8   * <p>Demonstrates Oracle Java Code Conventions and Google Java Style Guide:
+  9   * explicit imports, named constants, 4-space indentation, K&amp;R braces,
+ 10   * Javadoc comments, input validation, and single-responsibility methods.
+ 11   */
+ 12  public final class DoseAdherenceCalculator {
+ 13  
+ 14      public static final int DEFAULT_GRACE_PERIOD_MINUTES = 15;
+ 15      public static final double HIGH_ADHERENCE_THRESHOLD_PERCENT = 80.0;
+ 16      public static final double MODERATE_ADHERENCE_THRESHOLD_PERCENT = 50.0;
+ 17      private static final double PERCENT_MULTIPLIER = 100.0;
+ 18      private static final double ROUNDING_FACTOR = 10.0;
+ 19  
+ 20      /**
+ 21       * Classification of patient adherence level based on timely dose percentage.
+ 22       */
+ 23      public enum AdherenceLevel {
+ 24          HIGH,
+ 25          MODERATE,
+ 26          LOW
+ 27      }
+ 28  
+ 29      /**
+ 30       * Immutable representation of a single scheduled medication dose event.
+ 31       */
+ 32      public static final class DoseEvent {
+ 33          private final boolean confirmed;
+ 34          private final int delayMinutes;
+ 35  
+ 36          /**
+ 37           * Creates a validated dose event.
+ 38           *
+ 39           * @param confirmed whether the user explicitly confirmed taking the dose
+ 40           * @param delayMinutes delay in minutes from the scheduled time (must be non-negative)
+ 41           * @throws IllegalArgumentException if {@code delayMinutes} is negative
+ 42           */
+ 43          public DoseEvent(boolean confirmed, int delayMinutes) {
+ 44              if (delayMinutes < 0) {
+ 45                  throw new IllegalArgumentException(
+ 46                          "Delay in minutes must not be negative: " + delayMinutes);
+ 47              }
+ 48              this.confirmed = confirmed;
+ 49              this.delayMinutes = delayMinutes;
+ 50          }
+ 51  
+ 52          public boolean isConfirmed() {
+ 53              return confirmed;
+ 54          }
+ 55  
+ 56          public int getDelayMinutes() {
+ 57              return delayMinutes;
+ 58          }
+ 59  
+ 60          /**
+ 61           * Checks whether the dose was confirmed within the allowed grace period.
+ 62           *
+ 63           * @param gracePeriodMinutes maximum allowed delay in minutes
+ 64           * @return {@code true} if confirmed on time, {@code false} otherwise
+ 65           */
+ 66          public boolean isTimely(int gracePeriodMinutes) {
+ 67              return confirmed && delayMinutes <= gracePeriodMinutes;
+ 68          }
+ 69      }
+ 70  
+ 71      /**
+ 72       * Calculates the percentage of doses confirmed within the allowed grace period.
+ 73       *
+ 74       * @param events list of scheduled dose events (must not be {@code null})
+ 75       * @param gracePeriodMinutes maximum allowed delay in minutes (must be non-negative)
+ 76       * @return adherence percentage rounded to one decimal place (0.0 to 100.0)
+ 77       * @throws NullPointerException if {@code events} or any element is {@code null}
+ 78       * @throws IllegalArgumentException if {@code gracePeriodMinutes} is negative
+ 79       */
+ 80      public double calculateAdherencePercent(List<DoseEvent> events, int gracePeriodMinutes) {
+ 81          Objects.requireNonNull(events, "Dose event list must not be null");
+ 82          validateGracePeriod(gracePeriodMinutes);
+ 83  
+ 84          if (events.isEmpty()) {
+ 85              return 0.0;
+ 86          }
+ 87  
+ 88          int timelyCount = countTimelyDoses(events, gracePeriodMinutes);
+ 89          double rawPercent = (timelyCount * PERCENT_MULTIPLIER) / events.size();
+ 90          return roundToOneDecimal(rawPercent);
+ 91      }
+ 92  
+ 93      /**
+ 94       * Classifies an adherence percentage into a qualitative adherence level.
+ 95       *
+ 96       * @param adherencePercent calculated adherence percentage
+ 97       * @return corresponding {@link AdherenceLevel}
+ 98       * @throws IllegalArgumentException if {@code adherencePercent} is outside [0.0, 100.0]
+ 99       */
+100      public AdherenceLevel classifyAdherence(double adherencePercent) {
+101          if (adherencePercent < 0.0 || adherencePercent > PERCENT_MULTIPLIER) {
+102              throw new IllegalArgumentException(
+103                      "Adherence percentage must be between 0.0 and 100.0: " + adherencePercent);
+104          }
+105  
+106          if (adherencePercent >= HIGH_ADHERENCE_THRESHOLD_PERCENT) {
+107              return AdherenceLevel.HIGH;
+108          }
+109          if (adherencePercent >= MODERATE_ADHERENCE_THRESHOLD_PERCENT) {
+110              return AdherenceLevel.MODERATE;
+111          }
+112          return AdherenceLevel.LOW;
+113      }
+114  
+115      /**
+116       * Builds a formatted adherence summary for a specific patient using the default grace period.
+117       *
+118       * @param patientName non-blank display name of the patient
+119       * @param events list of scheduled dose events
+120       * @return formatted summary string
+121       * @throws IllegalArgumentException if {@code patientName} is null or blank
+122       */
+123      public String formatPatientSummary(String patientName, List<DoseEvent> events) {
+124          if (patientName == null || patientName.trim().isEmpty()) {
+125              throw new IllegalArgumentException("Patient name must not be null or blank");
+126          }
+127  
+128          double adherencePercent = calculateAdherencePercent(events, DEFAULT_GRACE_PERIOD_MINUTES);
+129          AdherenceLevel level = classifyAdherence(adherencePercent);
+130          return String.format(
+131                  Locale.ROOT,
+132                  "%s: %.1f%% (%s)",
+133                  patientName.trim(),
+134                  adherencePercent,
+135                  level.name());
+136      }
+137  
+138      private int countTimelyDoses(List<DoseEvent> events, int gracePeriodMinutes) {
+139          int timelyCount = 0;
+140          for (DoseEvent event : events) {
+141              Objects.requireNonNull(event, "Dose event element must not be null");
+142              if (event.isTimely(gracePeriodMinutes)) {
+143                  timelyCount++;
+144              }
+145          }
+146          return timelyCount;
+147      }
+148  
+149      private void validateGracePeriod(int gracePeriodMinutes) {
+150          if (gracePeriodMinutes < 0) {
+151              throw new IllegalArgumentException(
+152                      "Grace period must not be negative: " + gracePeriodMinutes);
+153          }
+154      }
+155  
+156      private double roundToOneDecimal(double value) {
+157          return Math.round(value * ROUNDING_FACTOR) / ROUNDING_FACTOR;
+158      }
+159  }
+
+Б.3 Модульні тести перевірки коректності та еквівалентності
+GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Pract1/ark-pzpi-24-7-osmanova-alime-pract1/DoseAdherenceCalculatorTest.java
+
+  1  import java.util.Arrays;
+  2  import java.util.Collections;
+  3  import java.util.List;
+  4  
+  5  /**
+  6   * Unit tests for {@link DoseAdherenceCalculator} following the Arrange-Act-Assert pattern.
+  7   *
+  8   * <p>Verifies adherence percentage calculation, boundary classification, input validation,
+  9   * and behavioral equivalence with {@link DoseAdherenceBad} on valid inputs.
+ 10   */
+ 11  public final class DoseAdherenceCalculatorTest {
+ 12  
+ 13      private final DoseAdherenceCalculator calculator = new DoseAdherenceCalculator();
+ 14  
+ 15      public static void main(String[] args) {
+ 16          DoseAdherenceCalculatorTest suite = new DoseAdherenceCalculatorTest();
+ 17          suite.testAllTimelyDosesReturnHundredPercent();
+ 18          suite.testMixedDosesCalculateExpectedPercentage();
+ 19          suite.testEmptyScheduleReturnsZero();
+ 20          suite.testAdherenceLevelBoundaries();
+ 21          suite.testNegativeGracePeriodThrowsException();
+ 22          suite.testNullEventsThrowException();
+ 23          suite.testBlankPatientNameThrowsException();
+ 24          suite.testEquivalenceWithUnformattedVersion();
+ 25          System.out.println("All 8 DoseAdherenceCalculator tests passed.");
+ 26      }
+ 27  
+ 28      public void testAllTimelyDosesReturnHundredPercent() {
+ 29          List<DoseAdherenceCalculator.DoseEvent> events = Arrays.asList(
+ 30                  new DoseAdherenceCalculator.DoseEvent(true, 0),
+ 31                  new DoseAdherenceCalculator.DoseEvent(true, 10),
+ 32                  new DoseAdherenceCalculator.DoseEvent(true, 15));
+ 33  
+ 34          double percent = calculator.calculateAdherencePercent(
+ 35                  events, DoseAdherenceCalculator.DEFAULT_GRACE_PERIOD_MINUTES);
+ 36  
+ 37          assertEquals(100.0, percent, "All timely doses must yield 100.0%");
+ 38      }
+ 39  
+ 40      public void testMixedDosesCalculateExpectedPercentage() {
+ 41          List<DoseAdherenceCalculator.DoseEvent> events = Arrays.asList(
+ 42                  new DoseAdherenceCalculator.DoseEvent(true, 5),
+ 43                  new DoseAdherenceCalculator.DoseEvent(true, 25),
+ 44                  new DoseAdherenceCalculator.DoseEvent(false, 0));
+ 45  
+ 46          double percent = calculator.calculateAdherencePercent(events, 15);
+ 47  
+ 48          assertEquals(33.3, percent, "One of three timely doses must yield 33.3%");
+ 49      }
+ 50  
+ 51      public void testEmptyScheduleReturnsZero() {
+ 52          double percent = calculator.calculateAdherencePercent(Collections.emptyList(), 15);
+ 53          assertEquals(0.0, percent, "Empty schedule must yield 0.0%");
+ 54      }
+ 55  
+ 56      public void testAdherenceLevelBoundaries() {
+ 57          assertEquals(
+ 58                  DoseAdherenceCalculator.AdherenceLevel.HIGH,
+ 59                  calculator.classifyAdherence(80.0),
+ 60                  "80.0% must classify as HIGH");
+ 61          assertEquals(
+ 62                  DoseAdherenceCalculator.AdherenceLevel.MODERATE,
+ 63                  calculator.classifyAdherence(50.0),
+ 64                  "50.0% must classify as MODERATE");
+ 65          assertEquals(
+ 66                  DoseAdherenceCalculator.AdherenceLevel.LOW,
+ 67                  calculator.classifyAdherence(49.9),
+ 68                  "49.9% must classify as LOW");
+ 69      }
+ 70  
+ 71      public void testNegativeGracePeriodThrowsException() {
+ 72          boolean threw = false;
+ 73          try {
+ 74              calculator.calculateAdherencePercent(Collections.emptyList(), -1);
+ 75          } catch (IllegalArgumentException expected) {
+ 76              threw = true;
+ 77          }
+ 78          assertTrue(threw, "Negative grace period must throw IllegalArgumentException");
+ 79      }
+ 80  
+ 81      public void testNullEventsThrowException() {
+ 82          boolean threw = false;
+ 83          try {
+ 84              calculator.calculateAdherencePercent(null, 15);
+ 85          } catch (NullPointerException expected) {
+ 86              threw = true;
+ 87          }
+ 88          assertTrue(threw, "Null event list must throw NullPointerException");
+ 89      }
+ 90  
+ 91      public void testBlankPatientNameThrowsException() {
+ 92          boolean threw = false;
+ 93          try {
+ 94              calculator.formatPatientSummary("   ", Collections.emptyList());
+ 95          } catch (IllegalArgumentException expected) {
+ 96              threw = true;
+ 97          }
+ 98          assertTrue(threw, "Blank patient name must throw IllegalArgumentException");
+ 99      }
+100  
+101      public void testEquivalenceWithUnformattedVersion() {
+102          List<int[]> rawEvents = Arrays.asList(
+103                  new int[] {1, 5},
+104                  new int[] {1, 15},
+105                  new int[] {1, 30},
+106                  new int[] {0, 0});
+107          List<DoseAdherenceCalculator.DoseEvent> typedEvents = Arrays.asList(
+108                  new DoseAdherenceCalculator.DoseEvent(true, 5),
+109                  new DoseAdherenceCalculator.DoseEvent(true, 15),
+110                  new DoseAdherenceCalculator.DoseEvent(true, 30),
+111                  new DoseAdherenceCalculator.DoseEvent(false, 0));
+112  
+113          String legacyResult = DoseAdherenceBad.rep("Olena", rawEvents);
+114          String cleanResult = calculator.formatPatientSummary("Olena", typedEvents);
+115  
+116          assertEquals(legacyResult, cleanResult, "Formatted version must preserve behavior");
+117      }
+118  
+119      private static void assertEquals(Object expected, Object actual, String message) {
+120          if (expected == null ? actual != null : !expected.equals(actual)) {
+121              throw new AssertionError(message + " (expected=" + expected + ", actual=" + actual + ")");
+122          }
+123      }
+124  
+125      private static void assertTrue(boolean condition, String message) {
+126          if (!condition) {
+127              throw new AssertionError(message);
+128          }
+129      }
+130  }
