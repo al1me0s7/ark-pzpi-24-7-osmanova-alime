@@ -1,0 +1,69 @@
+/**
+ * Named constants for DoseGuard Lab 3 server (business logic, RBAC, i18n, and administration).
+ */
+export const SERVER_CONFIG = {
+  DEFAULT_PORT: 3000,
+  API_PREFIX: "/api/v1",
+  JSON_BODY_LIMIT: "2mb",
+  DEFAULT_JWT_SECRET: "doseguard-dev-jwt-secret-change-in-prod",
+  JWT_TTL_SECONDS: 3600,
+} as const;
+
+export const DOMAIN_LIMITS = {
+  DEFAULT_GRACE_PERIOD_MINUTES: 15,
+  MIN_GRACE_PERIOD_MINUTES: 1,
+  MAX_GRACE_PERIOD_MINUTES: 180,
+  MIN_DOSAGE_MG: 0.1,
+  MAX_DOSAGE_MG: 10000,
+  MIN_PASSWORD_LENGTH: 8,
+  MAX_FULL_NAME_LENGTH: 120,
+  DEFAULT_PAGE_SIZE: 50,
+  MAX_PAGE_SIZE: 200,
+  MASS_DETECTION_THRESHOLD_GRAMS: 0.1,
+  HIGH_ADHERENCE_THRESHOLD_PERCENT: 80,
+  MODERATE_ADHERENCE_THRESHOLD_PERCENT: 50,
+  PERCENT_MULTIPLIER: 100,
+  MILLISECONDS_PER_MINUTE: 60000,
+  GRAMS_PER_OUNCE: 28.349523125,
+  MILLILITERS_PER_FLUID_OUNCE: 29.5735295625,
+  PASSWORD_SALT_BYTES: 16,
+  PASSWORD_KEY_LENGTH: 64,
+} as const;
+
+export const USER_ROLES = ["PATIENT", "CAREGIVER", "ADMIN"] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+export const SUPPORTED_LOCALES = ["uk", "en"] as const;
+export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
+
+export const UNIT_SYSTEMS = ["METRIC", "IMPERIAL"] as const;
+export type UnitSystem = (typeof UNIT_SYSTEMS)[number];
+
+export const INTAKE_EVENT_STATUSES = [
+  "SCHEDULED",
+  "DEVICE_OPENED",
+  "MASS_REMOVED",
+  "CONFIRMED",
+  "MISSED",
+  "UNCONFIRMED",
+] as const;
+
+export const CONFIRMATION_SOURCES = ["NONE", "BUTTON", "APP", "WEB"] as const;
+
+export const HTTP_STATUS = {
+  OK: 200,
+  CREATED: 201,
+  NO_CONTENT: 204,
+  BAD_REQUEST: 400,
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  INTERNAL_SERVER_ERROR: 500,
+} as const;
+
+export const PRISMA_ERROR_CODES = {
+  UNIQUE_CONSTRAINT_VIOLATION: "P2002",
+  FOREIGN_KEY_VIOLATION: "P2003",
+  RECORD_NOT_FOUND: "P2025",
+} as const;
