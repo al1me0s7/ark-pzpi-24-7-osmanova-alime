@@ -1,0 +1,838 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+Факультет комп'ютерних наук
+Кафедра програмної інженерії
+
+ЗВІТ
+до лабораторної роботи №2
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+на тему: «Розробка бази даних для серверної частини програмної системи та прикладного програмного інтерфейсу (API)»
+Проєкт: «Програмна система для контролю прийому ліків» (DoseGuard)
+
+Виконала: ст. гр. ПЗПІ-24-7 Османова А. Д.
+Перевірив: асистент кафедри ПІ Лапшин Д. Ю.
+
+Харків 2026
+
+ЗАВДАННЯ
+У межах лабораторної роботи №2 необхідно розробити архітектуру серверної частини програмної системи «Програмна система для контролю прийому ліків» (DoseGuard), побудувати UML-діаграму прецедентів серверної частини, ER-діаграму даних та діаграму структури реляційної бази даних, реалізувати базу даних за допомогою ORM Prisma (PostgreSQL), створити специфікацію і програмну реалізацію REST API на базі TypeScript, Node.js та Express, а також перевірити коректність взаємодії серверної частини з базою даних і клієнтами засобами автоматизованого тестування.
+
+1 ОПИС ІНЖЕНЕРНИХ РІШЕНЬ
+
+1.1 Будова програмної системи та технологічний стек
+Серверна частина системи DoseGuard побудована за багатошаровою архітектурою з чітким розділенням відповідальностей: шар маршрутизації (src/routes/apiRouter.ts), шар контролерів HTTP (src/controllers/index.ts), шар валідації DTO на базі бібліотеки Zod (src/schemas/validation.ts), шар доступу до даних (src/repositories/index.ts) на базі Prisma ORM та централізований обробник помилок (src/middleware/errorHandler.ts). Усі ліміти, коди статусів HTTP, коди помилок Prisma та параметри доменної валідації винесено в іменовані константи у файлі src/config/constants.ts, що виключає появу магічних чисел у коді.
+
+1.2 UML-діаграма прецедентів серверної частини
+Відповідно до розділу 3.1 документа Vision & Scope визначено чотирьох зовнішніх акторів серверної частини: Пацієнт, Довірена особа, IoT-пристрій ESP32 та Адміністратор. Усі прецеденти сформульовано дієсловами в інфінітиві. Зв'язки включення («include») використано для обов'язкових кроків предметної області («Підтверджувати прийом ліків» включає «Перевіряти стан події прийому»; «Отримувати пояснення розкладу та підсумок» включає «Переглядати журнал та агрегати пропусків»), а зв'язок розширення («extend») відображає опціональний експорт журналу у CSV або JSON. Автентифікація JWT, перевірка RBAC та аудит розглядаються як системні передумови й постумови. Діаграму прецедентів наведено на рисунку 1.1.
+Рисунок 1.1 - Діаграма прецедентів серверної частини системи DoseGuard
+
+1.3 ER-діаграма даних
+Концептуальна модель даних охоплює вісім сутностей предметної області: User (користувачі системи з ролями PATIENT, CAREGIVER, ADMIN), CaregiverLink (зв'язок надання прав доступу довіреній особі), PillboxDevice (зареєстровані органайзери ESP32 зі станом батарейки RTC), Compartment (комірки пристрою з прив'язаним препаратом і тарою маси), MedicationSchedule (розклад прийому з часом доби, днями тижня та допустимим вікном затримки), IntakeEvent (роздільний облік запланованої події, відкривання комірки, зміни маси та ручного підтвердження), AuditLog (журнал аудиту дій) та TlsCertificate (реєстр сертифікатів). ER-діаграму наведено на рисунку 1.2.
+Рисунок 1.2 - ER-діаграма даних програмної системи DoseGuard
+
+1.4 Діаграма структури бази даних
+Фізичну схему бази даних спроєктовано для СУБД PostgreSQL у файлі prisma/schema.prisma (Додаток А, підрозділ А.1). Основні сутності нормалізовано до третьої нормальної форми (3НФ), а в таблиці intake_events застосовано свідому контрольовану денормалізацію (наявність зовнішніх ключів patient_id та compartment_id поруч із schedule_id) для швидких вибірок журналу по пацієнту без багатотабличних з'єднань та прямої фіксації апаратних подій комірки. Для гарантування 0% дубльованих нагадувань накладено обмеження унікальності на idempotency_key. Також задано складені унікальні ключі (device_id, slot_code) у compartments та (patient_id, caregiver_id) у caregiver_links, зовнішній ключ managed_by_user_id у tls_certificates, а паролі хешуються алгоритмом scrypt із випадковою сіллю. Діаграму структури БД наведено на рисунку 1.3.
+Рисунок 1.3 - Діаграма структури бази даних програмної системи DoseGuard
+
+1.5 Специфікація REST API (OpenAPI 3.0.3)
+Прикладний програмний інтерфейс побудовано за архітектурним стилем REST із версіонуванням префікса /api/v1 та автоматичною документацією OpenAPI 3.0.3 (доступною за маршрутами /api/v1/openapi.json та /api/v1/docs). Основні ендпоінти API наведено у таблиці 1.1, а код контролерів та маршрутизатора наведено у Додатку А (підрозділи А.3 та А.4).
+Таблиця 1.1 - Специфікація прикладного програмного інтерфейсу (REST API)
+Метод | Шлях (/api/v1) | Призначення ендпоінта | Коди відповідей
+GET | /health | Перевірка працездатності сервісу | 200
+GET | /openapi.json, /docs | Отримання специфікації OpenAPI 3.0.3 та Swagger UI | 200
+POST | /users | Реєстрація користувача та запис події аудиту | 201, 400, 409
+GET | /users, /users/:id | Отримання списку користувачів або профілю за ID | 200, 404
+PATCH | /users/:id | Оновлення профілю, локалі, часового поясу та системи мір | 200, 400, 404
+DELETE | /users/:id | Видалення облікового запису користувача | 204, 404
+POST / GET | /devices | Реєстрація органайзера ESP32 та перелік пристроїв | 201, 200, 409
+POST / GET | /compartments | Прив'язка комірки до препарату та перелік комірок | 201, 200, 409
+POST / GET | /schedules | Створення розкладу прийому ліків та перелік розкладів | 201, 200, 400
+DELETE | /schedules/:id | Видалення запису розкладу | 204, 404
+POST / GET | /intake-events | Ідемпотентна фіксація події прийому та історія журналу | 201, 200, 409
+PATCH | /intake-events/:id | Оновлення події: відкривання, зміна маси, ручне підтвердження | 200, 400, 404
+POST / GET | /caregiver-links | Надання доступу довіреній особі та перелік зв'язків | 201, 200, 400
+GET | /audit-logs | Перегляд журналу аудиту системних змін | 200
+POST / GET | /certificates | Реєстрація та перелік метаданих TLS-сертифікатів | 201, 200, 409
+
+1.6 Автоматизоване тестування бази даних та REST API
+Для перевірки коректності реалізації розроблено набір із 7 інтеграційних тестів у файлі tests/api.test.ts із використанням Vitest, Supertest та реального клієнта Prisma ORM. Тести охоплюють: перевірку /health та OpenAPI-специфікації; CRUD-операції над користувачами з перевіркою 409 Conflict при дублюванні email; реєстрацію пристрою ESP32 та унікальність слотів комірок; валідацію формату часу в розкладі (400 Bad Request); ідемпотентне створення події прийому з відхиленням дублів idempotencyKey (409 Conflict) та роздільну фіксацію відкривання комірки, зміни маси (-0,52 г) і ручного підтвердження кнопкою; заборону самоприв'язки довіреної особи; перевірку журналу аудиту через GET /api/v1/audit-logs та реєстрацію TLS-сертифікатів через POST/GET /api/v1/certificates із прив'язкою до користувача. Компіляція TypeScript (tsc --noEmit) завершилася з 0 помилок, усі 7 тестів пройдено успішно.
+
+ВИСНОВКИ
+У ході виконання лабораторної роботи №2 спроєктовано та реалізовано базу даних і REST API серверної частини програмної системи для контролю прийому ліків DoseGuard на стеку TypeScript, Node.js, Express, Prisma ORM та PostgreSQL. Створено UML-діаграму прецедентів серверної частини, ER-діаграму даних та діаграму структури бази даних із 8 нормалізованих таблиць. Реалізовано шар доступу до даних, валідацію DTO, специфікацію OpenAPI 3.0.3 та централізовану обробку помилок. Успішне проходження 7 інтеграційних тестів підтвердило коректну взаємодію серверної частини з базою даних і клієнтами, включно з механізмом запобігання дублям та роздільним обліком подій пристрою, маси і підтвердження користувача.
+
+ВИКОРИСТАНІ ДЖЕРЕЛА
+1. Prisma ORM Documentation: Schema Reference and Client API. URL: https://www.prisma.io/docs (дата звернення: 14.12.2026).
+2. Express.js Official Documentation. URL: https://expressjs.com/ (дата звернення: 14.12.2026).
+3. PostgreSQL 16 Official Documentation. URL: https://www.postgresql.org/docs/ (дата звернення: 14.12.2026).
+4. OpenAPI Specification v3.0.3. URL: https://spec.openapis.org/oas/v3.0.3 (дата звернення: 14.12.2026).
+5. Vitest Testing Framework Documentation. URL: https://vitest.dev/ (дата звернення: 14.12.2026).
+6. ДСТУ 3008:2015. Інформація та документація. Звіти у сфері науки і техніки. Структура та правила оформлювання. Київ: ДП «УкрНДНЦ», 2016. 26 с.
+
+ДОДАТОК А
+Програмний код бази даних та REST API
+
+А.1 Схема бази даних Prisma (PostgreSQL)
+GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab2/ark-pzpi-24-7-osmanova-alime-lab2/prisma/schema.prisma
+
+  1  generator client {
+  2    provider = "prisma-client-js"
+  3  }
+  4  
+  5  datasource db {
+  6    provider = "postgresql"
+  7    url      = env("DATABASE_URL")
+  8  }
+  9  
+ 10  model User {
+ 11    id           String   @id @default(uuid())
+ 12    email        String   @unique
+ 13    passwordHash String   @map("password_hash")
+ 14    fullName     String   @map("full_name")
+ 15    role         String   @default("PATIENT")
+ 16    locale       String   @default("uk")
+ 17    timezone     String   @default("Europe/Kyiv")
+ 18    unitSystem   String   @default("METRIC") @map("unit_system")
+ 19    createdAt    DateTime @default(now()) @map("created_at")
+ 20    updatedAt    DateTime @updatedAt @map("updated_at")
+ 21  
+ 22    devices            PillboxDevice[]
+ 23    schedules          MedicationSchedule[]
+ 24    intakeEvents       IntakeEvent[]
+ 25    patientLinks       CaregiverLink[]      @relation("PatientCaregiverLinks")
+ 26    caregiverLinks     CaregiverLink[]      @relation("CaregiverUserLinks")
+ 27    auditLogs          AuditLog[]
+ 28    managedCertificates TlsCertificate[]
+ 29  
+ 30    @@map("users")
+ 31  }
+ 32  
+ 33  model CaregiverLink {
+ 34    id              String    @id @default(uuid())
+ 35    patientId       String    @map("patient_id")
+ 36    caregiverId     String    @map("caregiver_id")
+ 37    canEditSchedule Boolean   @default(false) @map("can_edit_schedule")
+ 38    canViewLogs     Boolean   @default(true) @map("can_view_logs")
+ 39    revokedAt       DateTime? @map("revoked_at")
+ 40    createdAt       DateTime  @default(now()) @map("created_at")
+ 41  
+ 42    patient   User @relation("PatientCaregiverLinks", fields: [patientId], references: [id], onDelete: Cascade)
+ 43    caregiver User @relation("CaregiverUserLinks", fields: [caregiverId], references: [id], onDelete: Cascade)
+ 44  
+ 45    @@unique([patientId, caregiverId])
+ 46    @@map("caregiver_links")
+ 47  }
+ 48  
+ 49  model PillboxDevice {
+ 50    id              String    @id @default(uuid())
+ 51    serialNumber    String    @unique @map("serial_number")
+ 52    ownerId         String    @map("owner_id")
+ 53    firmwareVersion String    @default("1.0.0") @map("firmware_version")
+ 54    rtcBatteryOk    Boolean   @default(true) @map("rtc_battery_ok")
+ 55    lastSyncAt      DateTime? @map("last_sync_at")
+ 56    createdAt       DateTime  @default(now()) @map("created_at")
+ 57  
+ 58    owner        User          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+ 59    compartments Compartment[]
+ 60  
+ 61    @@map("pillbox_devices")
+ 62  }
+ 63  
+ 64  model Compartment {
+ 65    id             String  @id @default(uuid())
+ 66    deviceId       String  @map("device_id")
+ 67    slotCode       String  @map("slot_code")
+ 68    medicationName String  @map("medication_name")
+ 69    dosageMg       Float   @map("dosage_mg")
+ 70    tareMassGrams  Float   @default(0.0) @map("tare_mass_grams")
+ 71    isActive       Boolean @default(true) @map("is_active")
+ 72  
+ 73    device       PillboxDevice        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+ 74    schedules    MedicationSchedule[]
+ 75    intakeEvents IntakeEvent[]
+ 76  
+ 77    @@unique([deviceId, slotCode])
+ 78    @@map("compartments")
+ 79  }
+ 80  
+ 81  model MedicationSchedule {
+ 82    id                 String   @id @default(uuid())
+ 83    patientId          String   @map("patient_id")
+ 84    compartmentId      String   @map("compartment_id")
+ 85    timeOfDay          String   @map("time_of_day")
+ 86    daysOfWeek         String   @map("days_of_week")
+ 87    gracePeriodMinutes Int      @default(15) @map("grace_period_minutes")
+ 88    isActive           Boolean  @default(true) @map("is_active")
+ 89    createdAt          DateTime @default(now()) @map("created_at")
+ 90  
+ 91    patient      User          @relation(fields: [patientId], references: [id], onDelete: Cascade)
+ 92    compartment  Compartment   @relation(fields: [compartmentId], references: [id], onDelete: Cascade)
+ 93    intakeEvents IntakeEvent[]
+ 94  
+ 95    @@map("medication_schedules")
+ 96  }
+ 97  
+ 98  model IntakeEvent {
+ 99    id                 String    @id @default(uuid())
+100    scheduleId         String    @map("schedule_id")
+101    compartmentId      String    @map("compartment_id")
+102    patientId          String    @map("patient_id")
+103    scheduledForUtc    DateTime  @map("scheduled_for_utc")
+104    idempotencyKey     String    @unique @map("idempotency_key")
+105    status             String    @default("SCHEDULED")
+106    deviceOpenedAt     DateTime? @map("device_opened_at")
+107    massDeltaGrams     Float?    @map("mass_delta_grams")
+108    manualConfirmedAt  DateTime? @map("manual_confirmed_at")
+109    confirmationSource String    @default("NONE") @map("confirmation_source")
+110    createdAt          DateTime  @default(now()) @map("created_at")
+111  
+112    schedule    MedicationSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+113    compartment Compartment        @relation(fields: [compartmentId], references: [id], onDelete: Cascade)
+114    patient     User               @relation(fields: [patientId], references: [id], onDelete: Cascade)
+115  
+116    @@map("intake_events")
+117  }
+118  
+119  model AuditLog {
+120    id          String   @id @default(uuid())
+121    actorUserId String?  @map("actor_user_id")
+122    action      String
+123    entityType  String   @map("entity_type")
+124    entityId    String   @map("entity_id")
+125    detailsJson String   @map("details_json")
+126    createdAt   DateTime @default(now()) @map("created_at")
+127  
+128    actor User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+129  
+130    @@map("audit_logs")
+131  }
+132  
+133  model TlsCertificate {
+134    id                String   @id @default(uuid())
+135    managedByUserId   String?  @map("managed_by_user_id")
+136    commonName        String   @unique @map("common_name")
+137    fingerprintSha256 String   @unique @map("fingerprint_sha256")
+138    validFrom         DateTime @map("valid_from")
+139    validTo           DateTime @map("valid_to")
+140    status            String   @default("ACTIVE")
+141    createdAt         DateTime @default(now()) @map("created_at")
+142  
+143    managedBy User? @relation(fields: [managedByUserId], references: [id], onDelete: SetNull)
+144  
+145    @@map("tls_certificates")
+146  }
+
+А.2 Шар взаємодії серверної частини з БД (ORM Prisma)
+GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab2/ark-pzpi-24-7-osmanova-alime-lab2/src/repositories/index.ts
+
+  1  import crypto from "crypto";
+  2  import { PrismaClient } from "@prisma/client";
+  3  import { DOMAIN_LIMITS } from "../config/constants";
+  4  
+  5  const PASSWORD_SALT_BYTES = 16;
+  6  const PASSWORD_KEY_LENGTH = 64;
+  7  
+  8  /**
+  9   * Data access layer encapsulating all Prisma ORM operations for DoseGuard entities.
+ 10   */
+ 11  export class DoseGuardRepository {
+ 12    constructor(private readonly db: PrismaClient) {}
+ 13  
+ 14    // ---------- Users ----------
+ 15    async createUser(input: {
+ 16      email: string;
+ 17      password: string;
+ 18      fullName: string;
+ 19      role: string;
+ 20      locale: string;
+ 21      timezone: string;
+ 22      unitSystem: string;
+ 23    }) {
+ 24      const salt = crypto.randomBytes(PASSWORD_SALT_BYTES).toString("hex");
+ 25      const derivedKey = crypto
+ 26        .scryptSync(input.password, salt, PASSWORD_KEY_LENGTH)
+ 27        .toString("hex");
+ 28      const passwordHash = `${salt}:${derivedKey}`;
+ 29      return this.db.user.create({
+ 30        data: {
+ 31          email: input.email.toLowerCase(),
+ 32          passwordHash,
+ 33          fullName: input.fullName,
+ 34          role: input.role,
+ 35          locale: input.locale,
+ 36          timezone: input.timezone,
+ 37          unitSystem: input.unitSystem,
+ 38        },
+ 39        select: {
+ 40          id: true,
+ 41          email: true,
+ 42          fullName: true,
+ 43          role: true,
+ 44          locale: true,
+ 45          timezone: true,
+ 46          unitSystem: true,
+ 47          createdAt: true,
+ 48        },
+ 49      });
+ 50    }
+ 51  
+ 52    async listUsers(limit = DOMAIN_LIMITS.DEFAULT_PAGE_SIZE) {
+ 53      const safeLimit = Math.min(Math.max(1, limit), DOMAIN_LIMITS.MAX_PAGE_SIZE);
+ 54      return this.db.user.findMany({
+ 55        take: safeLimit,
+ 56        orderBy: { createdAt: "desc" },
+ 57        select: {
+ 58          id: true,
+ 59          email: true,
+ 60          fullName: true,
+ 61          role: true,
+ 62          locale: true,
+ 63          timezone: true,
+ 64          unitSystem: true,
+ 65          createdAt: true,
+ 66        },
+ 67      });
+ 68    }
+ 69  
+ 70    async findUserById(id: string) {
+ 71      return this.db.user.findUnique({
+ 72        where: { id },
+ 73        select: {
+ 74          id: true,
+ 75          email: true,
+ 76          fullName: true,
+ 77          role: true,
+ 78          locale: true,
+ 79          timezone: true,
+ 80          unitSystem: true,
+ 81          createdAt: true,
+ 82        },
+ 83      });
+ 84    }
+ 85  
+ 86    async updateUser(
+ 87      id: string,
+ 88      data: { fullName?: string; locale?: string; timezone?: string; unitSystem?: string }
+ 89    ) {
+ 90      return this.db.user.update({
+ 91        where: { id },
+ 92        data,
+ 93        select: {
+ 94          id: true,
+ 95          email: true,
+ 96          fullName: true,
+ 97          role: true,
+ 98          locale: true,
+ 99          timezone: true,
+100          unitSystem: true,
+101          updatedAt: true,
+102        },
+103      });
+104    }
+105  
+106    async deleteUser(id: string) {
+107      return this.db.user.delete({ where: { id } });
+108    }
+109  
+110    // ---------- Devices & Compartments ----------
+111    async createDevice(data: {
+112      serialNumber: string;
+113      ownerId: string;
+114      firmwareVersion: string;
+115      rtcBatteryOk: boolean;
+116    }) {
+117      return this.db.pillboxDevice.create({
+118        data,
+119        include: { compartments: true },
+120      });
+121    }
+122  
+123    async listDevices(ownerId?: string) {
+124      return this.db.pillboxDevice.findMany({
+125        where: ownerId ? { ownerId } : undefined,
+126        include: { compartments: true },
+127        orderBy: { createdAt: "desc" },
+128      });
+129    }
+130  
+131    async createCompartment(data: {
+132      deviceId: string;
+133      slotCode: string;
+134      medicationName: string;
+135      dosageMg: number;
+136      tareMassGrams: number;
+137    }) {
+138      return this.db.compartment.create({ data });
+139    }
+140  
+141    async listCompartments(deviceId?: string) {
+142      return this.db.compartment.findMany({
+143        where: deviceId ? { deviceId } : undefined,
+144        orderBy: { slotCode: "asc" },
+145      });
+146    }
+147  
+148    // ---------- Medication Schedules ----------
+149    async createSchedule(data: {
+150      patientId: string;
+151      compartmentId: string;
+152      timeOfDay: string;
+153      daysOfWeek: string;
+154      gracePeriodMinutes: number;
+155    }) {
+156      return this.db.medicationSchedule.create({
+157        data,
+158        include: { compartment: true },
+159      });
+160    }
+161  
+162    async listSchedules(patientId?: string) {
+163      return this.db.medicationSchedule.findMany({
+164        where: patientId ? { patientId } : undefined,
+165        include: { compartment: true },
+166        orderBy: { timeOfDay: "asc" },
+167      });
+168    }
+169  
+170    async deleteSchedule(id: string) {
+171      return this.db.medicationSchedule.delete({ where: { id } });
+172    }
+173  
+174    // ---------- Intake Events (Separated Device / Mass / Confirmation) ----------
+175    async createIntakeEvent(data: {
+176      scheduleId: string;
+177      compartmentId: string;
+178      patientId: string;
+179      scheduledForUtc: Date;
+180      idempotencyKey: string;
+181      status: string;
+182      deviceOpenedAt?: Date;
+183      massDeltaGrams?: number;
+184      manualConfirmedAt?: Date;
+185      confirmationSource: string;
+186    }) {
+187      return this.db.intakeEvent.create({ data });
+188    }
+189  
+190    async listIntakeEvents(patientId?: string) {
+191      return this.db.intakeEvent.findMany({
+192        where: patientId ? { patientId } : undefined,
+193        orderBy: { scheduledForUtc: "desc" },
+194      });
+195    }
+196  
+197    async updateIntakeEvent(
+198      id: string,
+199      data: {
+200        status?: string;
+201        deviceOpenedAt?: Date;
+202        massDeltaGrams?: number;
+203        manualConfirmedAt?: Date;
+204        confirmationSource?: string;
+205      }
+206    ) {
+207      return this.db.intakeEvent.update({ where: { id }, data });
+208    }
+209  
+210    // ---------- Caregiver Links ----------
+211    async createCaregiverLink(data: {
+212      patientId: string;
+213      caregiverId: string;
+214      canEditSchedule: boolean;
+215      canViewLogs: boolean;
+216    }) {
+217      return this.db.caregiverLink.create({ data });
+218    }
+219  
+220    async listCaregiverLinks(patientId?: string) {
+221      return this.db.caregiverLink.findMany({
+222        where: patientId ? { patientId } : undefined,
+223        orderBy: { createdAt: "desc" },
+224      });
+225    }
+226  
+227    // ---------- Audit Trail & TLS Certificates ----------
+228    async writeAuditLog(data: {
+229      actorUserId?: string;
+230      action: string;
+231      entityType: string;
+232      entityId: string;
+233      details: Record<string, unknown>;
+234    }) {
+235      return this.db.auditLog.create({
+236        data: {
+237          actorUserId: data.actorUserId ?? null,
+238          action: data.action,
+239          entityType: data.entityType,
+240          entityId: data.entityId,
+241          detailsJson: JSON.stringify(data.details),
+242        },
+243      });
+244    }
+245  
+246    async listAuditLogs(limit = DOMAIN_LIMITS.DEFAULT_PAGE_SIZE) {
+247      const safeLimit = Math.min(Math.max(1, limit), DOMAIN_LIMITS.MAX_PAGE_SIZE);
+248      return this.db.auditLog.findMany({
+249        take: safeLimit,
+250        orderBy: { createdAt: "desc" },
+251      });
+252    }
+253  
+254    async createCertificate(data: {
+255      managedByUserId?: string;
+256      commonName: string;
+257      fingerprintSha256: string;
+258      validFrom: Date;
+259      validTo: Date;
+260      status: string;
+261    }) {
+262      return this.db.tlsCertificate.create({
+263        data: {
+264          managedByUserId: data.managedByUserId ?? null,
+265          commonName: data.commonName,
+266          fingerprintSha256: data.fingerprintSha256,
+267          validFrom: data.validFrom,
+268          validTo: data.validTo,
+269          status: data.status,
+270        },
+271      });
+272    }
+273  
+274    async listCertificates() {
+275      return this.db.tlsCertificate.findMany({
+276        orderBy: { createdAt: "desc" },
+277      });
+278    }
+279  }
+
+А.3 Контролери взаємодії серверної частини з клієнтами (REST API)
+GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab2/ark-pzpi-24-7-osmanova-alime-lab2/src/controllers/index.ts
+
+  1  import { NextFunction, Request, Response } from "express";
+  2  import { HTTP_STATUS } from "../config/constants";
+  3  import { AppError } from "../middleware/errorHandler";
+  4  import { DoseGuardRepository } from "../repositories";
+  5  import {
+  6    createCaregiverLinkSchema,
+  7    createCertificateSchema,
+  8    createCompartmentSchema,
+  9    createDeviceSchema,
+ 10    createIntakeEventSchema,
+ 11    createScheduleSchema,
+ 12    createUserSchema,
+ 13    updateIntakeEventSchema,
+ 14    updateUserSchema,
+ 15  } from "../schemas/validation";
+ 16  
+ 17  /**
+ 18   * REST API controllers validating client payloads and delegating persistence to Prisma repository.
+ 19   */
+ 20  export class DoseGuardController {
+ 21    constructor(private readonly repo: DoseGuardRepository) {}
+ 22  
+ 23    health = (_req: Request, res: Response): void => {
+ 24      res.status(HTTP_STATUS.OK).json({ status: "ok", service: "doseguard-api", version: "1.0.0" });
+ 25    };
+ 26  
+ 27    // ---------- Users ----------
+ 28    createUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+ 29      try {
+ 30        const dto = createUserSchema.parse(req.body);
+ 31        const user = await this.repo.createUser(dto);
+ 32        await this.repo.writeAuditLog({
+ 33          actorUserId: user.id,
+ 34          action: "USER_CREATED",
+ 35          entityType: "User",
+ 36          entityId: user.id,
+ 37          details: { role: user.role, timezone: user.timezone },
+ 38        });
+ 39        res.status(HTTP_STATUS.CREATED).json(user);
+ 40      } catch (err) {
+ 41        next(err);
+ 42      }
+ 43    };
+ 44  
+ 45    listUsers = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+ 46      try {
+ 47        const users = await this.repo.listUsers();
+ 48        res.status(HTTP_STATUS.OK).json(users);
+ 49      } catch (err) {
+ 50        next(err);
+ 51      }
+ 52    };
+ 53  
+ 54    getUserById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+ 55      try {
+ 56        const user = await this.repo.findUserById(String(req.params.id));
+ 57        if (!user) {
+ 58          throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
+ 59        }
+ 60        res.status(HTTP_STATUS.OK).json(user);
+ 61      } catch (err) {
+ 62        next(err);
+ 63      }
+ 64    };
+ 65  
+ 66    updateUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+ 67      try {
+ 68        const dto = updateUserSchema.parse(req.body);
+ 69        const updated = await this.repo.updateUser(String(req.params.id), dto);
+ 70        res.status(HTTP_STATUS.OK).json(updated);
+ 71      } catch (err) {
+ 72        next(err);
+ 73      }
+ 74    };
+ 75  
+ 76    deleteUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+ 77      try {
+ 78        const targetId = String(req.params.id);
+ 79        await this.repo.deleteUser(targetId);
+ 80        await this.repo.writeAuditLog({
+ 81          action: "USER_DELETED",
+ 82          entityType: "User",
+ 83          entityId: targetId,
+ 84          details: { deletedUserId: targetId },
+ 85        });
+ 86        res.status(HTTP_STATUS.NO_CONTENT).send();
+ 87      } catch (err) {
+ 88        next(err);
+ 89      }
+ 90    };
+ 91  
+ 92    // ---------- Devices & Compartments ----------
+ 93    createDevice = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+ 94      try {
+ 95        const dto = createDeviceSchema.parse(req.body);
+ 96        const device = await this.repo.createDevice(dto);
+ 97        res.status(HTTP_STATUS.CREATED).json(device);
+ 98      } catch (err) {
+ 99        next(err);
+100      }
+101    };
+102  
+103    listDevices = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+104      try {
+105        const ownerId = typeof req.query.ownerId === "string" ? req.query.ownerId : undefined;
+106        const devices = await this.repo.listDevices(ownerId);
+107        res.status(HTTP_STATUS.OK).json(devices);
+108      } catch (err) {
+109        next(err);
+110      }
+111    };
+112  
+113    createCompartment = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+114      try {
+115        const dto = createCompartmentSchema.parse(req.body);
+116        const compartment = await this.repo.createCompartment(dto);
+117        res.status(HTTP_STATUS.CREATED).json(compartment);
+118      } catch (err) {
+119        next(err);
+120      }
+121    };
+122  
+123    listCompartments = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+124      try {
+125        const deviceId = typeof req.query.deviceId === "string" ? req.query.deviceId : undefined;
+126        const compartments = await this.repo.listCompartments(deviceId);
+127        res.status(HTTP_STATUS.OK).json(compartments);
+128      } catch (err) {
+129        next(err);
+130      }
+131    };
+132  
+133    // ---------- Schedules ----------
+134    createSchedule = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+135      try {
+136        const dto = createScheduleSchema.parse(req.body);
+137        const schedule = await this.repo.createSchedule(dto);
+138        res.status(HTTP_STATUS.CREATED).json(schedule);
+139      } catch (err) {
+140        next(err);
+141      }
+142    };
+143  
+144    listSchedules = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+145      try {
+146        const patientId = typeof req.query.patientId === "string" ? req.query.patientId : undefined;
+147        const schedules = await this.repo.listSchedules(patientId);
+148        res.status(HTTP_STATUS.OK).json(schedules);
+149      } catch (err) {
+150        next(err);
+151      }
+152    };
+153  
+154    deleteSchedule = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+155      try {
+156        await this.repo.deleteSchedule(String(req.params.id));
+157        res.status(HTTP_STATUS.NO_CONTENT).send();
+158      } catch (err) {
+159        next(err);
+160      }
+161    };
+162  
+163    // ---------- Intake Events ----------
+164    createIntakeEvent = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+165      try {
+166        const dto = createIntakeEventSchema.parse(req.body);
+167        const event = await this.repo.createIntakeEvent({
+168          scheduleId: dto.scheduleId,
+169          compartmentId: dto.compartmentId,
+170          patientId: dto.patientId,
+171          scheduledForUtc: new Date(dto.scheduledForUtc),
+172          idempotencyKey: dto.idempotencyKey,
+173          status: dto.status,
+174          deviceOpenedAt: dto.deviceOpenedAt ? new Date(dto.deviceOpenedAt) : undefined,
+175          massDeltaGrams: dto.massDeltaGrams,
+176          manualConfirmedAt: dto.manualConfirmedAt ? new Date(dto.manualConfirmedAt) : undefined,
+177          confirmationSource: dto.confirmationSource,
+178        });
+179        res.status(HTTP_STATUS.CREATED).json(event);
+180      } catch (err) {
+181        next(err);
+182      }
+183    };
+184  
+185    listIntakeEvents = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+186      try {
+187        const patientId = typeof req.query.patientId === "string" ? req.query.patientId : undefined;
+188        const events = await this.repo.listIntakeEvents(patientId);
+189        res.status(HTTP_STATUS.OK).json(events);
+190      } catch (err) {
+191        next(err);
+192      }
+193    };
+194  
+195    updateIntakeEvent = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+196      try {
+197        const dto = updateIntakeEventSchema.parse(req.body);
+198        const updated = await this.repo.updateIntakeEvent(String(req.params.id), {
+199          status: dto.status,
+200          deviceOpenedAt: dto.deviceOpenedAt ? new Date(dto.deviceOpenedAt) : undefined,
+201          massDeltaGrams: dto.massDeltaGrams,
+202          manualConfirmedAt: dto.manualConfirmedAt ? new Date(dto.manualConfirmedAt) : undefined,
+203          confirmationSource: dto.confirmationSource,
+204        });
+205        res.status(HTTP_STATUS.OK).json(updated);
+206      } catch (err) {
+207        next(err);
+208      }
+209    };
+210  
+211    // ---------- Caregiver Links ----------
+212    createCaregiverLink = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+213      try {
+214        const dto = createCaregiverLinkSchema.parse(req.body);
+215        if (dto.patientId === dto.caregiverId) {
+216          throw new AppError(HTTP_STATUS.BAD_REQUEST, "Patient and caregiver must be distinct users");
+217        }
+218        const link = await this.repo.createCaregiverLink(dto);
+219        await this.repo.writeAuditLog({
+220          actorUserId: dto.patientId,
+221          action: "CAREGIVER_LINK_CREATED",
+222          entityType: "CaregiverLink",
+223          entityId: link.id,
+224          details: { caregiverId: dto.caregiverId, canEditSchedule: dto.canEditSchedule },
+225        });
+226        res.status(HTTP_STATUS.CREATED).json(link);
+227      } catch (err) {
+228        next(err);
+229      }
+230    };
+231  
+232    listCaregiverLinks = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+233      try {
+234        const patientId = typeof req.query.patientId === "string" ? req.query.patientId : undefined;
+235        const links = await this.repo.listCaregiverLinks(patientId);
+236        res.status(HTTP_STATUS.OK).json(links);
+237      } catch (err) {
+238        next(err);
+239      }
+240    };
+241  
+242    // ---------- Audit Logs & TLS Certificates ----------
+243    listAuditLogs = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+244      try {
+245        const logs = await this.repo.listAuditLogs();
+246        res.status(HTTP_STATUS.OK).json(logs);
+247      } catch (err) {
+248        next(err);
+249      }
+250    };
+251  
+252    createCertificate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+253      try {
+254        const dto = createCertificateSchema.parse(req.body);
+255        const cert = await this.repo.createCertificate({
+256          managedByUserId: dto.managedByUserId,
+257          commonName: dto.commonName,
+258          fingerprintSha256: dto.fingerprintSha256,
+259          validFrom: new Date(dto.validFrom),
+260          validTo: new Date(dto.validTo),
+261          status: dto.status,
+262        });
+263        await this.repo.writeAuditLog({
+264          actorUserId: dto.managedByUserId,
+265          action: "TLS_CERTIFICATE_REGISTERED",
+266          entityType: "TlsCertificate",
+267          entityId: cert.id,
+268          details: { commonName: cert.commonName, status: cert.status },
+269        });
+270        res.status(HTTP_STATUS.CREATED).json(cert);
+271      } catch (err) {
+272        next(err);
+273      }
+274    };
+275  
+276    listCertificates = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+277      try {
+278        const certs = await this.repo.listCertificates();
+279        res.status(HTTP_STATUS.OK).json(certs);
+280      } catch (err) {
+281        next(err);
+282      }
+283    };
+284  }
+
+А.4 Маршрутизація REST API
+GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab2/ark-pzpi-24-7-osmanova-alime-lab2/src/routes/apiRouter.ts
+
+  1  import { Router } from "express";
+  2  import swaggerUi from "swagger-ui-express";
+  3  import { DoseGuardController } from "../controllers";
+  4  import { openApiDocument } from "../docs/openapi";
+  5  
+  6  export function createApiRouter(controller: DoseGuardController): Router {
+  7    const router = Router();
+  8  
+  9    router.get("/health", controller.health);
+ 10    router.get("/openapi.json", (_req, res) => res.json(openApiDocument));
+ 11    router.use("/docs", swaggerUi.serve, swaggerUi.setup(openApiDocument));
+ 12  
+ 13    router.post("/users", controller.createUser);
+ 14    router.get("/users", controller.listUsers);
+ 15    router.get("/users/:id", controller.getUserById);
+ 16    router.patch("/users/:id", controller.updateUser);
+ 17    router.delete("/users/:id", controller.deleteUser);
+ 18  
+ 19    router.post("/devices", controller.createDevice);
+ 20    router.get("/devices", controller.listDevices);
+ 21  
+ 22    router.post("/compartments", controller.createCompartment);
+ 23    router.get("/compartments", controller.listCompartments);
+ 24  
+ 25    router.post("/schedules", controller.createSchedule);
+ 26    router.get("/schedules", controller.listSchedules);
+ 27    router.delete("/schedules/:id", controller.deleteSchedule);
+ 28  
+ 29    router.post("/intake-events", controller.createIntakeEvent);
+ 30    router.get("/intake-events", controller.listIntakeEvents);
+ 31    router.patch("/intake-events/:id", controller.updateIntakeEvent);
+ 32  
+ 33    router.post("/caregiver-links", controller.createCaregiverLink);
+ 34    router.get("/caregiver-links", controller.listCaregiverLinks);
+ 35  
+ 36    router.get("/audit-logs", controller.listAuditLogs);
+ 37    router.post("/certificates", controller.createCertificate);
+ 38    router.get("/certificates", controller.listCertificates);
+ 39  
+ 40    return router;
+ 41  }

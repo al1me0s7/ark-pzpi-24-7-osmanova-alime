@@ -1,0 +1,146 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  fullName     String   @map("full_name")
+  role         String   @default("PATIENT")
+  locale       String   @default("uk")
+  timezone     String   @default("Europe/Kyiv")
+  unitSystem   String   @default("METRIC") @map("unit_system")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  devices            PillboxDevice[]
+  schedules          MedicationSchedule[]
+  intakeEvents       IntakeEvent[]
+  patientLinks       CaregiverLink[]      @relation("PatientCaregiverLinks")
+  caregiverLinks     CaregiverLink[]      @relation("CaregiverUserLinks")
+  auditLogs          AuditLog[]
+  managedCertificates TlsCertificate[]
+
+  @@map("users")
+}
+
+model CaregiverLink {
+  id              String    @id @default(uuid())
+  patientId       String    @map("patient_id")
+  caregiverId     String    @map("caregiver_id")
+  canEditSchedule Boolean   @default(false) @map("can_edit_schedule")
+  canViewLogs     Boolean   @default(true) @map("can_view_logs")
+  revokedAt       DateTime? @map("revoked_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  patient   User @relation("PatientCaregiverLinks", fields: [patientId], references: [id], onDelete: Cascade)
+  caregiver User @relation("CaregiverUserLinks", fields: [caregiverId], references: [id], onDelete: Cascade)
+
+  @@unique([patientId, caregiverId])
+  @@map("caregiver_links")
+}
+
+model PillboxDevice {
+  id              String    @id @default(uuid())
+  serialNumber    String    @unique @map("serial_number")
+  ownerId         String    @map("owner_id")
+  firmwareVersion String    @default("1.0.0") @map("firmware_version")
+  rtcBatteryOk    Boolean   @default(true) @map("rtc_battery_ok")
+  lastSyncAt      DateTime? @map("last_sync_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  owner        User          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  compartments Compartment[]
+
+  @@map("pillbox_devices")
+}
+
+model Compartment {
+  id             String  @id @default(uuid())
+  deviceId       String  @map("device_id")
+  slotCode       String  @map("slot_code")
+  medicationName String  @map("medication_name")
+  dosageMg       Float   @map("dosage_mg")
+  tareMassGrams  Float   @default(0.0) @map("tare_mass_grams")
+  isActive       Boolean @default(true) @map("is_active")
+
+  device       PillboxDevice        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  schedules    MedicationSchedule[]
+  intakeEvents IntakeEvent[]
+
+  @@unique([deviceId, slotCode])
+  @@map("compartments")
+}
+
+model MedicationSchedule {
+  id                 String   @id @default(uuid())
+  patientId          String   @map("patient_id")
+  compartmentId      String   @map("compartment_id")
+  timeOfDay          String   @map("time_of_day")
+  daysOfWeek         String   @map("days_of_week")
+  gracePeriodMinutes Int      @default(15) @map("grace_period_minutes")
+  isActive           Boolean  @default(true) @map("is_active")
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  patient      User          @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  compartment  Compartment   @relation(fields: [compartmentId], references: [id], onDelete: Cascade)
+  intakeEvents IntakeEvent[]
+
+  @@map("medication_schedules")
+}
+
+model IntakeEvent {
+  id                 String    @id @default(uuid())
+  scheduleId         String    @map("schedule_id")
+  compartmentId      String    @map("compartment_id")
+  patientId          String    @map("patient_id")
+  scheduledForUtc    DateTime  @map("scheduled_for_utc")
+  idempotencyKey     String    @unique @map("idempotency_key")
+  status             String    @default("SCHEDULED")
+  deviceOpenedAt     DateTime? @map("device_opened_at")
+  massDeltaGrams     Float?    @map("mass_delta_grams")
+  manualConfirmedAt  DateTime? @map("manual_confirmed_at")
+  confirmationSource String    @default("NONE") @map("confirmation_source")
+  createdAt          DateTime  @default(now()) @map("created_at")
+
+  schedule    MedicationSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  compartment Compartment        @relation(fields: [compartmentId], references: [id], onDelete: Cascade)
+  patient     User               @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@map("intake_events")
+}
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  actorUserId String?  @map("actor_user_id")
+  action      String
+  entityType  String   @map("entity_type")
+  entityId    String   @map("entity_id")
+  detailsJson String   @map("details_json")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  actor User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@map("audit_logs")
+}
+
+model TlsCertificate {
+  id                String   @id @default(uuid())
+  managedByUserId   String?  @map("managed_by_user_id")
+  commonName        String   @unique @map("common_name")
+  fingerprintSha256 String   @unique @map("fingerprint_sha256")
+  validFrom         DateTime @map("valid_from")
+  validTo           DateTime @map("valid_to")
+  status            String   @default("ACTIVE")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  managedBy User? @relation(fields: [managedByUserId], references: [id], onDelete: SetNull)
+
+  @@map("tls_certificates")
+}
