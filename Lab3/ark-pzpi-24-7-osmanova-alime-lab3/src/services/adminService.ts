@@ -94,11 +94,18 @@ export class AdminService {
       throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
     }
 
+    let nextPasswordHash: string | undefined;
+    if (input.isBlocked === true && !existing.passwordHash.startsWith("BLOCKED:")) {
+      nextPasswordHash = `BLOCKED:${existing.passwordHash}`;
+    } else if (input.isBlocked === false && existing.passwordHash.startsWith("BLOCKED:")) {
+      nextPasswordHash = existing.passwordHash.slice("BLOCKED:".length);
+    }
+
     const updated = await this.db.user.update({
       where: { id: targetUserId },
       data: {
         ...(input.role !== undefined ? { role: input.role } : {}),
-        ...(input.isBlocked === true ? { passwordHash: "BLOCKED" } : {}),
+        ...(nextPasswordHash !== undefined ? { passwordHash: nextPasswordHash } : {}),
       },
       select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true },
     });
@@ -281,8 +288,28 @@ export class AdminService {
       validTo: string;
       status: string;
     }>;
+    const schedules = (envelope.payload.schedules ?? []) as Array<{
+      id: string;
+      patientId: string;
+      compartmentId: string;
+      timeOfDay: string;
+      daysOfWeek: string;
+      gracePeriodMinutes: number;
+      isActive: boolean;
+    }>;
+    const caregiverLinks = (envelope.payload.caregiverLinks ?? []) as Array<{
+      id: string;
+      patientId: string;
+      caregiverId: string;
+      canEditSchedule: boolean;
+      canViewLogs: boolean;
+      revokedAt?: string | null;
+    }>;
 
     let restoredCertificates = 0;
+    let restoredSchedules = 0;
+    let restoredCaregiverLinks = 0;
+
     await this.db.$transaction(async (tx) => {
       for (const cert of certificates) {
         await tx.tlsCertificate.upsert({
@@ -305,18 +332,63 @@ export class AdminService {
         });
         restoredCertificates++;
       }
+      for (const sc of schedules) {
+        await tx.medicationSchedule.upsert({
+          where: { id: sc.id },
+          update: {
+            timeOfDay: sc.timeOfDay,
+            daysOfWeek: sc.daysOfWeek,
+            gracePeriodMinutes: sc.gracePeriodMinutes,
+            isActive: sc.isActive,
+          },
+          create: {
+            id: sc.id,
+            patientId: sc.patientId,
+            compartmentId: sc.compartmentId,
+            timeOfDay: sc.timeOfDay,
+            daysOfWeek: sc.daysOfWeek,
+            gracePeriodMinutes: sc.gracePeriodMinutes,
+            isActive: sc.isActive,
+          },
+        });
+        restoredSchedules++;
+      }
+      for (const link of caregiverLinks) {
+        await tx.caregiverLink.upsert({
+          where: { patientId_caregiverId: { patientId: link.patientId, caregiverId: link.caregiverId } },
+          update: {
+            canEditSchedule: link.canEditSchedule,
+            canViewLogs: link.canViewLogs,
+            revokedAt: link.revokedAt ? new Date(link.revokedAt) : null,
+          },
+          create: {
+            id: link.id,
+            patientId: link.patientId,
+            caregiverId: link.caregiverId,
+            canEditSchedule: link.canEditSchedule,
+            canViewLogs: link.canViewLogs,
+            revokedAt: link.revokedAt ? new Date(link.revokedAt) : null,
+          },
+        });
+        restoredCaregiverLinks++;
+      }
       await tx.auditLog.create({
         data: {
           actorUserId: adminUserId,
           action: "SYSTEM_BACKUP_RESTORED",
           entityType: "System",
           entityId: adminUserId,
-          detailsJson: JSON.stringify({ restoredCertificates, backupTimestamp: envelope.generatedAtUtc }),
+          detailsJson: JSON.stringify({
+            restoredCertificates,
+            restoredSchedules,
+            restoredCaregiverLinks,
+            backupTimestamp: envelope.generatedAtUtc,
+          }),
         },
       });
     });
 
-    return { status: "RESTORED", restoredCertificates };
+    return { status: "RESTORED", restoredCertificates, restoredSchedules, restoredCaregiverLinks };
   }
 
   // ---------- CSV & JSON Export / Import ----------

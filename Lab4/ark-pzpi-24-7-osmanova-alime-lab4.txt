@@ -281,146 +281,424 @@ testTlsPemValidationAndLab3JsonContract | Перевірка BEGIN/END CERTIFICA
 
 А.4 Контролер автомата станів і налаштування команд (include/pillbox_controller.hpp)
 Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/include/pillbox_controller.hpp
-001  #pragma once
-002  
-003  #include <cstddef>
-004  #include <cstdint>
-005  #include <cstdio>
-006  #include <cstring>
-007  #include <functional>
-008  #include <string>
-009  
-010  #ifdef ARDUINO
-011  #include <freertos/FreeRTOS.h>
-012  #include <freertos/portmacro.h>
-013  #else
-014  #include <mutex>
-015  #endif
-016  
-017  #include "config.hpp"
-018  #include "domain_types.hpp"
-019  #include "tls_transport.hpp"
-020  #include "weight_stabilizer.hpp"
-021  
-022  namespace doseguard {
-023  
-024  /**
-025   * Thread-safe fixed-capacity command queue for BLE / Serial CLI input.
-026   * Uses zero dynamic allocation (no new/delete) to avoid heap fragmentation.
-027   */
-028  class CommandQueue {
-029  public:
-030    bool push(const BleCommand& cmd) {
-031      lock();
-032      bool ok = false;
-033      if (count_ < limits::MAX_BLE_COMMANDS) {
-034        items_[tail_] = cmd;
-035        tail_ = (tail_ + 1) % limits::MAX_BLE_COMMANDS;
-036        ++count_;
-037        ok = true;
-038      }
-039      unlock();
-040      return ok;
-041    }
-042  
-043    bool pop(BleCommand& out) {
-044      lock();
-045      bool ok = false;
-046      if (count_ > 0) {
-047        out = items_[head_];
-048        head_ = (head_ + 1) % limits::MAX_BLE_COMMANDS;
-049        --count_;
-050        ok = true;
-051      }
-052      unlock();
-053      return ok;
-054    }
-055  
-056    std::size_t size() {
-057      lock();
-058      const std::size_t n = count_;
-059      unlock();
-060      return n;
-061    }
-062  
-063  private:
-064    void lock() {
-065  #ifdef ARDUINO
-066      portENTER_CRITICAL(&mux_);
-067  #else
-068      mutex_.lock();
-069  #endif
-070    }
-071  
-072    void unlock() {
-073  #ifdef ARDUINO
-074      portEXIT_CRITICAL(&mux_);
-075  #else
-076      mutex_.unlock();
-077  #endif
-078    }
-079  
-080    BleCommand items_[limits::MAX_BLE_COMMANDS] = {};
-081    std::size_t head_ = 0;
-082    std::size_t tail_ = 0;
-083    std::size_t count_ = 0;
-084  #ifdef ARDUINO
-085    portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
-086  #else
-087    std::mutex mutex_;
-088  #endif
-089  };
-090  
-091  /**
-092   * Fixed-capacity FIFO buffer (64 events; oldest overwritten on overflow)
-093   * for offline telemetry persistence during Wi-Fi outages.
-094   * Distinguishes retryable errors (stop & keep) from permanent 4xx errors (drop).
-095   */
-096  class OfflineEventQueue {
-097  public:
-098    bool enqueue(const TelemetryEvent& evt) {
-099      if (count_ >= limits::MAX_OFFLINE_EVENTS) {
-100        head_ = (head_ + 1) % limits::MAX_OFFLINE_EVENTS;
-101        --count_;
-102      }
-103      items_[tail_] = evt;
-104      tail_ = (tail_ + 1) % limits::MAX_OFFLINE_EVENTS;
-105      ++count_;
-106      return true;
-107    }
-108  
-109    std::size_t pendingCount() const { return count_; }
-110  
-111    std::size_t flush(const std::function<TransportOutcome(const TelemetryEvent&)>& sender) {
-112      std::size_t delivered = 0;
-113      while (count_ > 0) {
-114        const TransportOutcome outcome = sender(items_[head_]);
-115        if (outcome == TransportOutcome::RETRYABLE_ERROR) {
-116          break;
-117        }
-118        head_ = (head_ + 1) % limits::MAX_OFFLINE_EVENTS;
-119        --count_;
-120        if (outcome == TransportOutcome::OK) {
-121          ++delivered;
-122        }
-123      }
-124      return delivered;
-125    }
-126  
-127  private:
-128    TelemetryEvent items_[limits::MAX_OFFLINE_EVENTS] = {};
-129    std::size_t head_ = 0;
-130    std::size_t tail_ = 0;
-131    std::size_t count_ = 0;
-132  };
-133  
-134  /**
-135   * Falling-edge (HIGH -> LOW) button detector with software debounce.
-136   */
-137  class FallingEdgeButton {
-138  public:
-139    bool update(bool currentLevelHigh, std::uint32_t nowMs) {
-140      bool fallingEdgeTriggered = false;
+300  class PillboxController {
+301  public:
+302    using TransportFn = std::function<TransportOutcome(const TelemetryEvent&)>;
+303  
+304    void setTransport(TransportFn fn) { transport_ = std::move(fn); }
+305    void setWifiConnected(bool connected) { wifiConnected_ = connected; }
+306    bool isWifiConnected() const { return wifiConnected_; }
+307    bool isSessionStopped() const { return sessionStopped_; }
+308    void resumeSession() { sessionStopped_ = false; }
+309  
+310    TlsConfig& tlsConfig() { return tlsConfig_; }
+311    const TlsConfig& tlsConfig() const { return tlsConfig_; }
+312    CommandQueue& commandQueue() { return cmdQueue_; }
+313    WeightStabilizer& stabilizer() { return stabilizer_; }
+314    std::size_t pendingOfflineCount() const { return offlineQueue_.pendingCount(); }
+315  
+316    WeightStabilizer* slotStabilizer(const char* slotCode) {
+317      for (std::size_t i = 0; i < slotCount_; ++i) {
+318        if (slots_[i].slotCode.equals(slotCode)) {
+319          return &slotStabilizers_[i];
+320        }
+321      }
+322      return nullptr;
+323    }
+324  
+325    void setSlotActiveEventId(const char* slotCode, const char* serverEventId) {
+326      for (std::size_t i = 0; i < slotCount_; ++i) {
+327        if (slots_[i].slotCode.equals(slotCode)) {
+328          slots_[i].activeEventId.assign(serverEventId);
+329          return;
+330        }
+331      }
+332    }
+333  
+334    const char* slotActiveEventId(const char* slotCode) const {
+335      const CompartmentSlot* s = findSlot(slotCode);
+336      return s ? s->activeEventId.data : "";
+337    }
+338  
+339    bool configureSlot(const char* slotCode, const char* compartmentId, const char* medName, double tareGrams) {
+340      for (std::size_t i = 0; i < slotCount_; ++i) {
+341        if (slots_[i].slotCode.equals(slotCode)) {
+342          slots_[i].compartmentId.assign(compartmentId);
+343          slots_[i].medicationName.assign(medName);
+344          slots_[i].tareMassGrams = tareGrams;
+345          return true;
+346        }
+347      }
+348      if (slotCount_ >= limits::MAX_SLOTS) {
+349        return false;
+350      }
+351      CompartmentSlot& s = slots_[slotCount_++];
+352      s.slotCode.assign(slotCode);
+353      s.compartmentId.assign(compartmentId);
+354      s.medicationName.assign(medName);
+355      s.tareMassGrams = tareGrams;
+356      return true;
+357    }
+358  
+359    CompartmentSlot* findSlotMut(const char* slotCode) {
+360      for (std::size_t i = 0; i < slotCount_; ++i) {
+361        if (slots_[i].slotCode.equals(slotCode)) {
+362          return &slots_[i];
+363        }
+364      }
+365      return nullptr;
+366    }
+367  
+368    const CompartmentSlot* findSlot(const char* slotCode) const {
+369      for (std::size_t i = 0; i < slotCount_; ++i) {
+370        if (slots_[i].slotCode.equals(slotCode)) {
+371          return &slots_[i];
+372        }
+373      }
+374      return nullptr;
+375    }
+376  
+377    bool addSchedule(const LocalSchedule& sched) {
+378      if (scheduleCount_ >= limits::MAX_SCHEDULES) {
+379        return false;
+380      }
+381      schedules_[scheduleCount_++] = sched;
+382      return true;
+383    }
+384  
+385    /**
+386     * Evaluates local RTC UTC time against stored schedules (respecting daysOfWeekMask).
+387     * Deduplicates reminders via idempotency key unified with Lab 3 server:
+388     * scheduleId:slotCode:YYYY-MM-DDTHH:MM.
+389     * dayOfWeek: 1 = Monday .. 7 = Sunday.
+390     */
+391    std::size_t evaluateLocalSchedule(
+392        std::uint16_t year,
+393        std::uint8_t month,
+394        std::uint8_t day,
+395        std::uint8_t hourUtc,
+396        std::uint8_t minuteUtc,
+397        std::uint8_t dayOfWeek = 1) {
+398      std::size_t triggered = 0;
+399      const std::uint8_t dayBit =
+400          (dayOfWeek >= 1 && dayOfWeek <= 7) ? static_cast<std::uint8_t>(1u << (dayOfWeek - 1)) : 0x7F;
+401  
+402      char minuteSlotBuf[24];
+403      char isoBuf[32];
+404      std::snprintf(
+405          minuteSlotBuf,
+406          sizeof(minuteSlotBuf),
+407          "%04u-%02u-%02uT%02u:%02u",
+408          year,
+409          month,
+410          day,
+411          hourUtc,
+412          minuteUtc);
+413      std::snprintf(
+414          isoBuf,
+415          sizeof(isoBuf),
+416          "%04u-%02u-%02uT%02u:%02u:00.000Z",
+417          year,
+418          month,
+419          day,
+420          hourUtc,
+421          minuteUtc);
+422  
+423      for (std::size_t i = 0; i < scheduleCount_; ++i) {
+424        const LocalSchedule& sc = schedules_[i];
+425        if (!sc.active || sc.hourUtc != hourUtc || sc.minuteUtc != minuteUtc) {
+426          continue;
+427        }
+428        if ((sc.daysOfWeekMask & dayBit) == 0) {
+429          continue;
+430        }
+431        char keyBuf[256];
+432        std::snprintf(keyBuf, sizeof(keyBuf), "%s:%s:%s", sc.scheduleId.data, sc.slotCode.data, minuteSlotBuf);
+433        if (wasKeyFired(keyBuf)) {
+434          continue;
+435        }
+436        markKeyFired(keyBuf);
+437  
+438        CompartmentSlot* slot = findSlotMut(sc.slotCode.data);
+439        if (slot) {
+440          slot->ledActive = true;
+441          slot->lastIdempotencyKey.assign(keyBuf);
+442        }
+443  
+444        TelemetryEvent evt;
+445        evt.kind = EventKind::SCHEDULE_TRIGGERED;
+446        evt.scheduleId = sc.scheduleId;
+447        evt.compartmentId = sc.compartmentId;
+448        evt.patientId = sc.patientId;
+449        evt.slotCode = sc.slotCode;
+450        evt.idempotencyKey.assign(keyBuf);
+451        evt.timestampIso.assign(isoBuf);
+452  
+453        emitEvent(evt);
+454        ++triggered;
+455      }
+456      return triggered;
+457    }
+458  
+459    void onCompartmentOpened(const char* slotCode, double currentPlatformGrams) {
+460      for (std::size_t i = 0; i < slotCount_; ++i) {
+461        if (slots_[i].slotCode.equals(slotCode)) {
+462          slots_[i].lidOpen = true;
+463          slots_[i].ledActive = false; // Extinguish reminder LED once user opens target compartment
+464          slots_[i].awaitingStabilization = false;
+465          lastActiveSlotCode_ = slots_[i].slotCode;
+466          slotStabilizers_[i].setBaseline(currentPlatformGrams);
+467          stabilizer_.setBaseline(currentPlatformGrams);
+468          return;
+469        }
+470      }
+471    }
+472  
+473    void beginStabilization(const char* slotCode, std::uint32_t nowMs) {
+474      for (std::size_t i = 0; i < slotCount_; ++i) {
+475        if (slots_[i].slotCode.equals(slotCode)) {
+476          slots_[i].lidOpen = false;
+477          slots_[i].awaitingStabilization = true;
+478          slots_[i].stabilizationStartMs = nowMs;
+479          slotStabilizers_[i].resetWindow();
+480          stabilizer_.resetWindow();
+481          return;
+482        }
+483      }
+484    }
+485  
+486    /**
+487     * Emits DEVICE_OPENED without mass delta if HX711 fails to stabilize within STABILIZATION_TIMEOUT_MS.
+488     */
+489    bool checkStabilizationTimeout(const char* slotCode, std::uint32_t nowMs, const char* timestampIso) {
+490      CompartmentSlot* slot = findSlotMut(slotCode);
+491      if (!slot || !slot->awaitingStabilization) {
+492        return false;
+493      }
+494      if ((nowMs - slot->stabilizationStartMs) < limits::STABILIZATION_TIMEOUT_MS) {
+495        return false;
+496      }
+497      slot->awaitingStabilization = false;
+498  
+499      TelemetryEvent evt;
+500      evt.kind = EventKind::DEVICE_OPENED;
+501      evt.eventId = slot->activeEventId;
+502      evt.idempotencyKey = slot->lastIdempotencyKey;
+503      evt.compartmentId = slot->compartmentId;
+504      evt.slotCode = slot->slotCode;
+505      evt.timestampIso.assign(timestampIso);
+506      evt.hasMassDelta = false;
+507      emitEvent(evt);
+508      return true;
+509    }
+510  
+511    /**
+512     * Called after lid closure when HX711 reading stabilizes.
+513     * Never sets MANUAL_CONFIRMED; records DEVICE_OPENED or MASS_REMOVED_UNCONFIRMED.
+514     */
+515    bool onCompartmentClosedWithStabilizedMass(
+516        const char* slotCode,
+517        const StabilizationResult& stab,
+518        const char* timestampIso) {
+519      if (!stab.stabilized) {
+520        return false;
+521      }
+522      CompartmentSlot* slot = findSlotMut(slotCode);
+523      if (!slot) {
+524        return false;
+525      }
+526      slot->lidOpen = false;
+527      slot->awaitingStabilization = false;
+528  
+529      TelemetryEvent evt;
+530      evt.kind = stab.significantRemovalDetected
+531                     ? EventKind::MASS_REMOVED_UNCONFIRMED
+532                     : EventKind::DEVICE_OPENED;
+533      evt.eventId = slot->activeEventId;
+534      evt.idempotencyKey = slot->lastIdempotencyKey;
+535      evt.compartmentId = slot->compartmentId;
+536      evt.slotCode = slot->slotCode;
+537      evt.timestampIso.assign(timestampIso);
+538      evt.hasMassDelta = true;
+539      evt.massDeltaGrams = stab.deltaFromBaselineGrams;
+540  
+541      emitEvent(evt);
+542      return true;
+543    }
+544  
+545    /**
+546     * Processes physical confirmation button strictly on falling edge (HIGH -> LOW).
+547     */
+548    bool onConfirmButtonSample(bool pinHigh, std::uint32_t nowMs, const char* timestampIso) {
+549      if (!confirmButton_.update(pinHigh, nowMs)) {
+550        return false;
+551      }
+552  
+553      for (std::size_t i = 0; i < slotCount_; ++i) {
+554        slots_[i].ledActive = false;
+555      }
+556  
+557      const CompartmentSlot* targetSlot = findSlot(lastActiveSlotCode_.data);
+558      TelemetryEvent evt;
+559      evt.kind = EventKind::MANUAL_CONFIRMED;
+560      evt.slotCode = lastActiveSlotCode_;
+561      if (targetSlot) {
+562        evt.eventId = targetSlot->activeEventId;
+563        evt.idempotencyKey = targetSlot->lastIdempotencyKey;
+564        evt.compartmentId = targetSlot->compartmentId;
+565      }
+566      evt.timestampIso.assign(timestampIso);
+567      evt.confirmationSource.assign("BUTTON");
+568  
+569      emitEvent(evt);
+570      return true;
+571    }
+572  
+573    /**
+574     * Drains queued BLE / Serial CLI commands safely in main loop context.
+575     * Forces an immediate offline buffer flush on STOP command.
+576     */
+577    std::size_t processPendingCommands(double currentPlatformGrams) {
+578      BleCommand cmd;
+579      std::size_t processed = 0;
+580      while (cmdQueue_.pop(cmd)) {
+581        ++processed;
+582        switch (cmd.kind) {
+583          case CommandKind::SET_SLOT:
+584            configureSlot(cmd.arg1.data, cmd.arg1.data, cmd.arg2.data, currentPlatformGrams);
+585            break;
+586          case CommandKind::SET_SCHEDULE:
+587            for (std::size_t i = 0; i < scheduleCount_; ++i) {
+588              if (schedules_[i].slotCode.equals(cmd.arg1.data)) {
+589                schedules_[i].hourUtc = cmd.hourUtc;
+590                schedules_[i].minuteUtc = cmd.minuteUtc;
+591              }
+592            }
+593            break;
+594          case CommandKind::SET_API:
+595            tlsConfig_.apiBaseUrl = cmd.arg1;
+596            break;
+597          case CommandKind::SET_TOKEN:
+598            tlsConfig_.bearerToken = cmd.arg1;
+599            break;
+600          case CommandKind::TARE:
+601            stabilizer_.setBaseline(currentPlatformGrams);
+602            break;
+603          case CommandKind::STOP:
+604            forceFlushOfflineBuffer();
+605            sessionStopped_ = true;
+606            break;
+607          case CommandKind::STATUS:
+608          case CommandKind::NONE:
+609            break;
+610        }
+611      }
+612      return processed;
+613    }
+614  
+615    std::size_t forceFlushOfflineBuffer() {
+616      if (!wifiConnected_ || !transport_ || !tlsConfig_.isValid()) {
+617        return 0;
+618      }
+619      return offlineQueue_.flush([this](const TelemetryEvent& queued) {
+620        TelemetryEvent copy = queued;
+621        // If event was buffered offline before receiving server UUID, attach latest resolved slot eventId
+622        if (copy.eventId.empty() && !copy.slotCode.empty()) {
+623          const CompartmentSlot* s = findSlot(copy.slotCode.data);
+624          if (s && !s->activeEventId.empty()) {
+625            copy.eventId = s->activeEventId;
+626          }
+627        }
+628        return transport_(copy);
+629      });
+630    }
+631  
+632    /**
+633     * Background Wi-Fi reconnect hook and periodic idle resend of buffered events.
+634     */
+635    std::size_t tickMaintenance(
+636        std::uint32_t nowMs,
+637        const std::function<bool()>& tryReconnectWifi) {
+638      if (!wifiConnected_) {
+639        if ((nowMs - lastReconnectAttemptMs_) >= limits::WIFI_RECONNECT_INTERVAL_MS) {
+640          lastReconnectAttemptMs_ = nowMs;
+641          if (tryReconnectWifi && tryReconnectWifi()) {
+642            wifiConnected_ = true;
+643          }
+644        }
+645        return 0;
+646      }
+647  
+648      if (offlineQueue_.pendingCount() > 0 &&
+649          (nowMs - lastIdleResendMs_) >= limits::IDLE_RESEND_INTERVAL_MS) {
+650        lastIdleResendMs_ = nowMs;
+651        return forceFlushOfflineBuffer();
+652      }
+653      return 0;
+654    }
+655  
+656  private:
+657    void emitEvent(const TelemetryEvent& evt) {
+658      if (wifiConnected_ && transport_ && tlsConfig_.isValid()) {
+659        if (offlineQueue_.pendingCount() > 0) {
+660          forceFlushOfflineBuffer();
+661        }
+662        const TransportOutcome outcome = transport_(evt);
+663        if (outcome == TransportOutcome::RETRYABLE_ERROR) {
+664          offlineQueue_.enqueue(evt);
+665        }
+666        // Permanent 4xx errors are intentionally not re-queued to avoid infinite retry loops
+667      } else {
+668        offlineQueue_.enqueue(evt);
+669      }
+670    }
+671  
+672    bool wasKeyFired(const char* key) const {
+673      for (std::size_t i = 0; i < firedKeyCount_; ++i) {
+674        if (firedKeys_[i].equals(key)) {
+675          return true;
+676        }
+677      }
+678      return false;
+679    }
+680  
+681    void markKeyFired(const char* key) {
+682      if (firedKeyCount_ < limits::MAX_FIRED_KEYS) {
+683        firedKeys_[firedKeyCount_++].assign(key);
+684      } else {
+685        for (std::size_t i = 1; i < limits::MAX_FIRED_KEYS; ++i) {
+686          firedKeys_[i - 1] = firedKeys_[i];
+687        }
+688        firedKeys_[limits::MAX_FIRED_KEYS - 1].assign(key);
+689      }
+690    }
+691  
+692    CompartmentSlot slots_[limits::MAX_SLOTS] = {};
+693    WeightStabilizer slotStabilizers_[limits::MAX_SLOTS] = {};
+694    std::size_t slotCount_ = 0;
+695  
+696    LocalSchedule schedules_[limits::MAX_SCHEDULES] = {};
+697    std::size_t scheduleCount_ = 0;
+698  
+699    FixedString firedKeys_[limits::MAX_FIRED_KEYS] = {};
+700    std::size_t firedKeyCount_ = 0;
+701  
+702    FixedString lastActiveSlotCode_;
+703  
+704    WeightStabilizer stabilizer_;
+705    FallingEdgeButton confirmButton_;
+706    OfflineEventQueue offlineQueue_;
+707    CommandQueue cmdQueue_;
+708    TlsConfig tlsConfig_;
+709    TransportFn transport_;
+710  
+711    bool wifiConnected_ = false;
+712    bool sessionStopped_ = false;
+713    std::uint32_t lastReconnectAttemptMs_ = 0;
+714    std::uint32_t lastIdleResendMs_ = 0;
+715  };
+716  
+717  } // namespace doseguard
 
 А.5 Основний цикл та налаштування ESP32 (src/main.cpp)
 Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/src/main.cpp
@@ -504,202 +782,214 @@ testTlsPemValidationAndLab3JsonContract | Перевірка BEGIN/END CERTIFICA
 078    if (evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
 079      std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/schedule", controller.tlsConfig().apiBaseUrl.data);
 080      doseguard::JsonContractSerializer::writeSchedulePayload(evt, payloadBuf, sizeof(payloadBuf));
-081    } else if (evt.kind == doseguard::EventKind::MANUAL_CONFIRMED) {
-082      if (evt.eventId.empty()) {
-083        return doseguard::TransportOutcome::RETRYABLE_ERROR;
-084      }
-085      std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/confirm", controller.tlsConfig().apiBaseUrl.data, evt.eventId.data);
-086      doseguard::JsonContractSerializer::writeConfirmPayload(evt, payloadBuf, sizeof(payloadBuf));
-087      usePatch = true;
-088    } else {
-089      if (evt.eventId.empty()) {
-090        return doseguard::TransportOutcome::RETRYABLE_ERROR;
-091      }
-092      std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/telemetry", controller.tlsConfig().apiBaseUrl.data, evt.eventId.data);
-093      doseguard::JsonContractSerializer::writeTelemetryPayload(evt, payloadBuf, sizeof(payloadBuf));
-094      usePatch = true;
-095    }
-096  
-097    HTTPClient http;
-098    http.setTimeout(doseguard::net::HTTP_TIMEOUT_MS);
-099    if (!http.begin(secureClient, urlBuf)) {
-100      return doseguard::TransportOutcome::RETRYABLE_ERROR;
-101    }
-102    http.addHeader("Content-Type", "application/json");
-103    if (controller.tlsConfig().hasAuthToken()) {
-104      std::snprintf(authBuf, sizeof(authBuf), "Bearer %s", controller.tlsConfig().bearerToken.data);
-105      http.addHeader("Authorization", authBuf);
-106    }
-107  
-108    const int code = usePatch ? http.PATCH(payloadBuf) : http.POST(payloadBuf);
-109    if (code >= 200 && code < 300 && evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
-110      const String respBody = http.getString();
-111      char serverEventId[doseguard::limits::MAX_TEXT_LEN] = {};
-112      if (doseguard::JsonContractSerializer::extractServerEventId(
-113              respBody.c_str(), serverEventId, sizeof(serverEventId))) {
-114        controller.setSlotActiveEventId(evt.slotCode.data, serverEventId);
-115      }
-116    }
-117    http.end();
-118    return doseguard::classifyHttpStatus(code);
-119  }
-120  
-121  void syncHardwareIndicators() {
-122    const auto* slotA1 = controller.findSlot("A1");
-123    const auto* slotA2 = controller.findSlot("A2");
-124    const bool a1On = slotA1 != nullptr && slotA1->ledActive;
-125    const bool a2On = slotA2 != nullptr && slotA2->ledActive;
-126  
-127    digitalWrite(doseguard::pins::LED_SLOT_A1, a1On ? HIGH : LOW);
-128    digitalWrite(doseguard::pins::LED_SLOT_A2, a2On ? HIGH : LOW);
-129    if (a1On || a2On) {
-130      tone(doseguard::pins::BUZZER, 2000, doseguard::limits::BUZZER_PULSE_MS);
-131    }
-132  }
-133  
-134  void pollSerialCliBridge() {
-135    while (Serial.available() > 0) {
-136      const char c = static_cast<char>(Serial.read());
-137      if (c == '\n' || c == '\r') {
-138        if (serialIdx > 0) {
-139          serialBuf[serialIdx] = '\0';
-140          const doseguard::BleCommand cmd = doseguard::parseCliCommand(serialBuf);
-141          if (cmd.kind != doseguard::CommandKind::NONE) {
-142            controller.commandQueue().push(cmd);
-143          }
-144          serialIdx = 0;
-145        }
-146      } else if (serialIdx + 1 < sizeof(serialBuf)) {
-147        serialBuf[serialIdx++] = c;
-148      }
-149    }
-150  }
-151  
-152  } // namespace
-153  
-154  void setup() {
-155    Serial.begin(115200);
-156    Wire.begin(doseguard::pins::I2C_SDA, doseguard::pins::I2C_SCL);
-157  
-158    pinMode(doseguard::pins::REED_SLOT_A1, INPUT_PULLUP);
-159    pinMode(doseguard::pins::REED_SLOT_A2, INPUT_PULLUP);
-160    pinMode(doseguard::pins::CONFIRM_BUTTON, INPUT_PULLUP);
-161    pinMode(doseguard::pins::LED_SLOT_A1, OUTPUT);
-162    pinMode(doseguard::pins::LED_SLOT_A2, OUTPUT);
-163    pinMode(doseguard::pins::BUZZER, OUTPUT);
-164  
-165    if (!rtc.begin()) {
-166      Serial.println("[DoseGuard] WARN: RTC module not detected on I2C 0x68.");
-167    } else if (!rtc.isrunning()) {
-168      rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-169    }
-170  
-171    scale.begin(doseguard::pins::HX711_DT, doseguard::pins::HX711_SCK);
-172    scale.set_scale(HX711_CALIBRATION_FACTOR);
-173    scale.tare();
-174  
-175    controller.configureSlot("A1", DEFAULT_COMP_A1_UUID, "Vitamin D3", 10.0);
-176    controller.configureSlot("A2", DEFAULT_COMP_A2_UUID, "Magnesium B6", 12.4);
-177  
-178    doseguard::LocalSchedule morning;
-179    morning.scheduleId.assign(DEFAULT_SCHED_A1_UUID);
-180    morning.compartmentId.assign(DEFAULT_COMP_A1_UUID);
-181    morning.patientId.assign(DEFAULT_PATIENT_UUID);
-182    morning.slotCode.assign("A1");
-183    morning.hourUtc = 8;
-184    morning.minuteUtc = 0;
-185    morning.daysOfWeekMask = 0x7F;
-186    controller.addSchedule(morning);
-187  
-188    controller.tlsConfig().rootCaPem = DOSEGUARD_ROOT_CA_PEM;
-189    controller.tlsConfig().allowInsecureTestbed = doseguard::net::ALLOW_INSECURE_TESTBED_TLS;
-190    controller.setTransport(sendEventOverHttps);
-191  
-192    WiFi.mode(WIFI_STA);
-193    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-194    Serial.println("[DoseGuard] ESP32 smart pillbox initialized (use Serial CLI SET_API / SET_TOKEN).");
-195  }
-196  
-197  void loop() {
-198    const std::uint32_t nowMs = millis();
-199  
-200    if (WiFi.status() == WL_CONNECTED && !ntpSynced) {
-201      configTime(0, 0, doseguard::net::NTP_SERVER);
-202      ntpSynced = true;
-203    }
-204  
-205    const DateTime dt = rtc.now();
-206    char isoNow[32];
-207    formatUtcIso(dt, isoNow, sizeof(isoNow));
-208  
-209    const bool scaleReady = scale.is_ready();
-210    if (scaleReady) {
-211      lastValidGrams = static_cast<double>(scale.get_units(1));
-212    }
-213  
-214    // 1. Drain BLE / Serial CLI commands safely (STOP triggers forced offline buffer flush)
-215    pollSerialCliBridge();
-216    controller.processPendingCommands(lastValidGrams);
-217  
-218    // 2. Maintain Wi-Fi connection in background and flush buffered events during idle
-219    controller.setWifiConnected(WiFi.status() == WL_CONNECTED);
-220    controller.tickMaintenance(nowMs, []() {
-221      WiFi.reconnect();
-222      return WiFi.status() == WL_CONNECTED;
-223    });
+081    } else {
+082      const char* resolvedId = !evt.eventId.empty()
+083                                   ? evt.eventId.data
+084                                   : controller.slotActiveEventId(evt.slotCode.data);
+085      if (!resolvedId || resolvedId[0] == '\0') {
+086        return doseguard::TransportOutcome::RETRYABLE_ERROR;
+087      }
+088      if (evt.kind == doseguard::EventKind::MANUAL_CONFIRMED) {
+089        std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/confirm", controller.tlsConfig().apiBaseUrl.data, resolvedId);
+090        doseguard::JsonContractSerializer::writeConfirmPayload(evt, payloadBuf, sizeof(payloadBuf));
+091      } else {
+092        std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/telemetry", controller.tlsConfig().apiBaseUrl.data, resolvedId);
+093        doseguard::JsonContractSerializer::writeTelemetryPayload(evt, payloadBuf, sizeof(payloadBuf));
+094      }
+095      usePatch = true;
+096    }
+097  
+098    HTTPClient http;
+099    http.setTimeout(doseguard::net::HTTP_TIMEOUT_MS);
+100    if (!http.begin(secureClient, urlBuf)) {
+101      return doseguard::TransportOutcome::RETRYABLE_ERROR;
+102    }
+103    http.addHeader("Content-Type", "application/json");
+104    if (controller.tlsConfig().hasAuthToken()) {
+105      std::snprintf(authBuf, sizeof(authBuf), "Bearer %s", controller.tlsConfig().bearerToken.data);
+106      http.addHeader("Authorization", authBuf);
+107    }
+108  
+109    const int code = usePatch ? http.PATCH(payloadBuf) : http.POST(payloadBuf);
+110    if (code >= 200 && code < 300 && evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
+111      const String respBody = http.getString();
+112      char serverEventId[doseguard::limits::MAX_TEXT_LEN] = {};
+113      if (doseguard::JsonContractSerializer::extractServerEventId(
+114              respBody.c_str(), serverEventId, sizeof(serverEventId))) {
+115        controller.setSlotActiveEventId(evt.slotCode.data, serverEventId);
+116      }
+117    }
+118    http.end();
+119    return doseguard::classifyHttpStatus(code);
+120  }
+121  
+122  void syncHardwareIndicators() {
+123    const auto* slotA1 = controller.findSlot("A1");
+124    const auto* slotA2 = controller.findSlot("A2");
+125    const bool a1On = slotA1 != nullptr && slotA1->ledActive;
+126    const bool a2On = slotA2 != nullptr && slotA2->ledActive;
+127  
+128    digitalWrite(doseguard::pins::LED_SLOT_A1, a1On ? HIGH : LOW);
+129    digitalWrite(doseguard::pins::LED_SLOT_A2, a2On ? HIGH : LOW);
+130    if (a1On || a2On) {
+131      tone(doseguard::pins::BUZZER, 2000, doseguard::limits::BUZZER_PULSE_MS);
+132    }
+133  }
+134  
+135  void pollSerialCliBridge() {
+136    while (Serial.available() > 0) {
+137      const char c = static_cast<char>(Serial.read());
+138      if (c == '\n' || c == '\r') {
+139        if (serialIdx > 0) {
+140          serialBuf[serialIdx] = '\0';
+141          const doseguard::BleCommand cmd = doseguard::parseCliCommand(serialBuf);
+142          if (cmd.kind != doseguard::CommandKind::NONE) {
+143            controller.commandQueue().push(cmd);
+144          }
+145          serialIdx = 0;
+146        }
+147      } else if (serialIdx + 1 < sizeof(serialBuf)) {
+148        serialBuf[serialIdx++] = c;
+149      }
+150    }
+151  }
+152  
+153  } // namespace
+154  
+155  void setup() {
+156    Serial.begin(115200);
+157    Wire.begin(doseguard::pins::I2C_SDA, doseguard::pins::I2C_SCL);
+158  
+159    pinMode(doseguard::pins::REED_SLOT_A1, INPUT_PULLUP);
+160    pinMode(doseguard::pins::REED_SLOT_A2, INPUT_PULLUP);
+161    pinMode(doseguard::pins::CONFIRM_BUTTON, INPUT_PULLUP);
+162    pinMode(doseguard::pins::LED_SLOT_A1, OUTPUT);
+163    pinMode(doseguard::pins::LED_SLOT_A2, OUTPUT);
+164    pinMode(doseguard::pins::BUZZER, OUTPUT);
+165  
+166    if (!rtc.begin()) {
+167      Serial.println("[DoseGuard] WARN: RTC module not detected on I2C 0x68.");
+168    } else if (!rtc.isrunning()) {
+169      rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+170    }
+171  
+172    scale.begin(doseguard::pins::HX711_DT, doseguard::pins::HX711_SCK);
+173    scale.set_scale(HX711_CALIBRATION_FACTOR);
+174    scale.tare();
+175  
+176    controller.configureSlot("A1", DEFAULT_COMP_A1_UUID, "Vitamin D3", 10.0);
+177    controller.configureSlot("A2", DEFAULT_COMP_A2_UUID, "Magnesium B6", 12.4);
+178  
+179    doseguard::LocalSchedule morning;
+180    morning.scheduleId.assign(DEFAULT_SCHED_A1_UUID);
+181    morning.compartmentId.assign(DEFAULT_COMP_A1_UUID);
+182    morning.patientId.assign(DEFAULT_PATIENT_UUID);
+183    morning.slotCode.assign("A1");
+184    morning.hourUtc = 8;
+185    morning.minuteUtc = 0;
+186    morning.daysOfWeekMask = 0x7F;
+187    controller.addSchedule(morning);
+188  
+189    controller.tlsConfig().rootCaPem = DOSEGUARD_ROOT_CA_PEM;
+190    controller.tlsConfig().allowInsecureTestbed = doseguard::net::ALLOW_INSECURE_TESTBED_TLS;
+191    controller.setTransport(sendEventOverHttps);
+192  
+193    WiFi.mode(WIFI_STA);
+194    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+195    Serial.println("[DoseGuard] ESP32 smart pillbox initialized (use Serial CLI SET_API / SET_TOKEN).");
+196  }
+197  
+198  void loop() {
+199    const std::uint32_t nowMs = millis();
+200  
+201    if (WiFi.status() == WL_CONNECTED && !ntpSynced) {
+202      configTime(0, 0, doseguard::net::NTP_SERVER);
+203      struct tm timeinfo = {};
+204      if (getLocalTime(&timeinfo, 2000) && (timeinfo.tm_year + 1900) >= 2024) {
+205        rtc.adjust(DateTime(
+206            timeinfo.tm_year + 1900,
+207            timeinfo.tm_mon + 1,
+208            timeinfo.tm_mday,
+209            timeinfo.tm_hour,
+210            timeinfo.tm_min,
+211            timeinfo.tm_sec));
+212        ntpSynced = true;
+213      }
+214    }
+215  
+216    const DateTime dt = rtc.now();
+217    char isoNow[32];
+218    formatUtcIso(dt, isoNow, sizeof(isoNow));
+219  
+220    const bool scaleReady = scale.is_ready();
+221    if (scaleReady) {
+222      lastValidGrams = static_cast<double>(scale.get_units(1));
+223    }
 224  
-225    if (controller.isSessionStopped()) {
-226      delay(50);
-227      return;
-228    }
-229  
-230    // 3. Evaluate local RTC schedule with idempotency deduplication & daysOfWeekMask
-231    if (controller.evaluateLocalSchedule(
-232            dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), toIsoDayOfWeek(dt)) > 0) {
-233      syncHardwareIndicators();
-234    }
+225    // 1. Drain BLE / Serial CLI commands safely (STOP triggers forced offline buffer flush)
+226    pollSerialCliBridge();
+227    controller.processPendingCommands(lastValidGrams);
+228  
+229    // 2. Maintain Wi-Fi connection in background and flush buffered events during idle
+230    controller.setWifiConnected(WiFi.status() == WL_CONNECTED);
+231    controller.tickMaintenance(nowMs, []() {
+232      WiFi.reconnect();
+233      return WiFi.status() == WL_CONNECTED;
+234    });
 235  
-236    // 4. Read reed switches (HIGH = lid opened, LOW = lid closed with magnet)
-237    const bool reedA1Open = (digitalRead(doseguard::pins::REED_SLOT_A1) == HIGH);
-238    const bool reedA2Open = (digitalRead(doseguard::pins::REED_SLOT_A2) == HIGH);
-239  
-240    if (reedA1Open && !prevReedA1Open) {
-241      controller.onCompartmentOpened("A1", lastValidGrams);
-242      syncHardwareIndicators();
-243    } else if (!reedA1Open && prevReedA1Open) {
-244      controller.beginStabilization("A1", nowMs);
+236    if (controller.isSessionStopped()) {
+237      delay(50);
+238      return;
+239    }
+240  
+241    // 3. Evaluate local RTC schedule with idempotency deduplication & daysOfWeekMask
+242    if (controller.evaluateLocalSchedule(
+243            dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), toIsoDayOfWeek(dt)) > 0) {
+244      syncHardwareIndicators();
 245    }
 246  
-247    if (reedA2Open && !prevReedA2Open) {
-248      controller.onCompartmentOpened("A2", lastValidGrams);
-249      syncHardwareIndicators();
-250    } else if (!reedA2Open && prevReedA2Open) {
-251      controller.beginStabilization("A2", nowMs);
-252    }
-253  
-254    prevReedA1Open = reedA1Open;
-255    prevReedA2Open = reedA2Open;
-256  
-257    // 5. Per-slot HX711 stabilization (only when scaleReady == true) + timeout fallback
-258    for (const char* slotCode : {"A1", "A2"}) {
-259      const auto* slot = controller.findSlot(slotCode);
-260      if (slot && slot->awaitingStabilization) {
-261        if (scaleReady) {
-262          const auto stab = controller.stabilizer().pushSample(lastValidGrams);
-263          if (stab.stabilized) {
-264            controller.onCompartmentClosedWithStabilizedMass(slotCode, stab, isoNow);
-265          }
-266        }
-267        controller.checkStabilizationTimeout(slotCode, nowMs, isoNow);
-268      }
-269    }
-270  
-271    // 6. Process explicit manual confirmation button strictly on falling edge (HIGH -> LOW)
-272    const bool btnHigh = (digitalRead(doseguard::pins::CONFIRM_BUTTON) == HIGH);
-273    if (controller.onConfirmButtonSample(btnHigh, nowMs, isoNow)) {
-274      syncHardwareIndicators();
-275      Serial.println("[DoseGuard] Manual intake confirmed via physical button.");
-276    }
-277  
-278    delay(20);
-279  }
+247    // 4. Read reed switches (HIGH = lid opened, LOW = lid closed with magnet)
+248    const bool reedA1Open = (digitalRead(doseguard::pins::REED_SLOT_A1) == HIGH);
+249    const bool reedA2Open = (digitalRead(doseguard::pins::REED_SLOT_A2) == HIGH);
+250  
+251    if (reedA1Open && !prevReedA1Open) {
+252      controller.onCompartmentOpened("A1", lastValidGrams);
+253      syncHardwareIndicators();
+254    } else if (!reedA1Open && prevReedA1Open) {
+255      controller.beginStabilization("A1", nowMs);
+256    }
+257  
+258    if (reedA2Open && !prevReedA2Open) {
+259      controller.onCompartmentOpened("A2", lastValidGrams);
+260      syncHardwareIndicators();
+261    } else if (!reedA2Open && prevReedA2Open) {
+262      controller.beginStabilization("A2", nowMs);
+263    }
+264  
+265    prevReedA1Open = reedA1Open;
+266    prevReedA2Open = reedA2Open;
+267  
+268    // 5. Independent per-slot HX711 stabilization (only when scaleReady == true) + timeout fallback
+269    for (const char* slotCode : {"A1", "A2"}) {
+270      const auto* slot = controller.findSlot(slotCode);
+271      auto* stabPtr = controller.slotStabilizer(slotCode);
+272      if (slot && stabPtr && slot->awaitingStabilization) {
+273        if (scaleReady) {
+274          const auto stab = stabPtr->pushSample(lastValidGrams);
+275          if (stab.stabilized) {
+276            controller.onCompartmentClosedWithStabilizedMass(slotCode, stab, isoNow);
+277          }
+278        }
+279        controller.checkStabilizationTimeout(slotCode, nowMs, isoNow);
+280      }
+281    }
+282  
+283    // 6. Process explicit manual confirmation button strictly on falling edge (HIGH -> LOW)
+284    const bool btnHigh = (digitalRead(doseguard::pins::CONFIRM_BUTTON) == HIGH);
+285    if (controller.onConfirmButtonSample(btnHigh, nowMs, isoNow)) {
+286      syncHardwareIndicators();
+287      Serial.println("[DoseGuard] Manual intake confirmed via physical button.");
+288    }
+289  
+290    delay(20);
+291  }

@@ -313,6 +313,15 @@ public:
   WeightStabilizer& stabilizer() { return stabilizer_; }
   std::size_t pendingOfflineCount() const { return offlineQueue_.pendingCount(); }
 
+  WeightStabilizer* slotStabilizer(const char* slotCode) {
+    for (std::size_t i = 0; i < slotCount_; ++i) {
+      if (slots_[i].slotCode.equals(slotCode)) {
+        return &slotStabilizers_[i];
+      }
+    }
+    return nullptr;
+  }
+
   void setSlotActiveEventId(const char* slotCode, const char* serverEventId) {
     for (std::size_t i = 0; i < slotCount_; ++i) {
       if (slots_[i].slotCode.equals(slotCode)) {
@@ -448,26 +457,30 @@ public:
   }
 
   void onCompartmentOpened(const char* slotCode, double currentPlatformGrams) {
-    CompartmentSlot* slot = findSlotMut(slotCode);
-    if (!slot) {
-      return;
+    for (std::size_t i = 0; i < slotCount_; ++i) {
+      if (slots_[i].slotCode.equals(slotCode)) {
+        slots_[i].lidOpen = true;
+        slots_[i].ledActive = false; // Extinguish reminder LED once user opens target compartment
+        slots_[i].awaitingStabilization = false;
+        lastActiveSlotCode_ = slots_[i].slotCode;
+        slotStabilizers_[i].setBaseline(currentPlatformGrams);
+        stabilizer_.setBaseline(currentPlatformGrams);
+        return;
+      }
     }
-    slot->lidOpen = true;
-    slot->ledActive = false; // Extinguish reminder LED once user opens target compartment
-    slot->awaitingStabilization = false;
-    lastActiveSlotCode_ = slot->slotCode;
-    stabilizer_.setBaseline(currentPlatformGrams);
   }
 
   void beginStabilization(const char* slotCode, std::uint32_t nowMs) {
-    CompartmentSlot* slot = findSlotMut(slotCode);
-    if (!slot) {
-      return;
+    for (std::size_t i = 0; i < slotCount_; ++i) {
+      if (slots_[i].slotCode.equals(slotCode)) {
+        slots_[i].lidOpen = false;
+        slots_[i].awaitingStabilization = true;
+        slots_[i].stabilizationStartMs = nowMs;
+        slotStabilizers_[i].resetWindow();
+        stabilizer_.resetWindow();
+        return;
+      }
     }
-    slot->lidOpen = false;
-    slot->awaitingStabilization = true;
-    slot->stabilizationStartMs = nowMs;
-    stabilizer_.resetWindow();
   }
 
   /**
@@ -677,6 +690,7 @@ private:
   }
 
   CompartmentSlot slots_[limits::MAX_SLOTS] = {};
+  WeightStabilizer slotStabilizers_[limits::MAX_SLOTS] = {};
   std::size_t slotCount_ = 0;
 
   LocalSchedule schedules_[limits::MAX_SCHEDULES] = {};

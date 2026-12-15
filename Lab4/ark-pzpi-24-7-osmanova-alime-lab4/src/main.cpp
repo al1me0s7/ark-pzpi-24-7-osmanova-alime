@@ -78,19 +78,20 @@ doseguard::TransportOutcome sendEventOverHttps(const doseguard::TelemetryEvent& 
   if (evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
     std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/schedule", controller.tlsConfig().apiBaseUrl.data);
     doseguard::JsonContractSerializer::writeSchedulePayload(evt, payloadBuf, sizeof(payloadBuf));
-  } else if (evt.kind == doseguard::EventKind::MANUAL_CONFIRMED) {
-    if (evt.eventId.empty()) {
-      return doseguard::TransportOutcome::RETRYABLE_ERROR;
-    }
-    std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/confirm", controller.tlsConfig().apiBaseUrl.data, evt.eventId.data);
-    doseguard::JsonContractSerializer::writeConfirmPayload(evt, payloadBuf, sizeof(payloadBuf));
-    usePatch = true;
   } else {
-    if (evt.eventId.empty()) {
+    const char* resolvedId = !evt.eventId.empty()
+                                 ? evt.eventId.data
+                                 : controller.slotActiveEventId(evt.slotCode.data);
+    if (!resolvedId || resolvedId[0] == '\0') {
       return doseguard::TransportOutcome::RETRYABLE_ERROR;
     }
-    std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/telemetry", controller.tlsConfig().apiBaseUrl.data, evt.eventId.data);
-    doseguard::JsonContractSerializer::writeTelemetryPayload(evt, payloadBuf, sizeof(payloadBuf));
+    if (evt.kind == doseguard::EventKind::MANUAL_CONFIRMED) {
+      std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/confirm", controller.tlsConfig().apiBaseUrl.data, resolvedId);
+      doseguard::JsonContractSerializer::writeConfirmPayload(evt, payloadBuf, sizeof(payloadBuf));
+    } else {
+      std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/telemetry", controller.tlsConfig().apiBaseUrl.data, resolvedId);
+      doseguard::JsonContractSerializer::writeTelemetryPayload(evt, payloadBuf, sizeof(payloadBuf));
+    }
     usePatch = true;
   }
 
@@ -199,7 +200,17 @@ void loop() {
 
   if (WiFi.status() == WL_CONNECTED && !ntpSynced) {
     configTime(0, 0, doseguard::net::NTP_SERVER);
-    ntpSynced = true;
+    struct tm timeinfo = {};
+    if (getLocalTime(&timeinfo, 2000) && (timeinfo.tm_year + 1900) >= 2024) {
+      rtc.adjust(DateTime(
+          timeinfo.tm_year + 1900,
+          timeinfo.tm_mon + 1,
+          timeinfo.tm_mday,
+          timeinfo.tm_hour,
+          timeinfo.tm_min,
+          timeinfo.tm_sec));
+      ntpSynced = true;
+    }
   }
 
   const DateTime dt = rtc.now();
@@ -254,12 +265,13 @@ void loop() {
   prevReedA1Open = reedA1Open;
   prevReedA2Open = reedA2Open;
 
-  // 5. Per-slot HX711 stabilization (only when scaleReady == true) + timeout fallback
+  // 5. Independent per-slot HX711 stabilization (only when scaleReady == true) + timeout fallback
   for (const char* slotCode : {"A1", "A2"}) {
     const auto* slot = controller.findSlot(slotCode);
-    if (slot && slot->awaitingStabilization) {
+    auto* stabPtr = controller.slotStabilizer(slotCode);
+    if (slot && stabPtr && slot->awaitingStabilization) {
       if (scaleReady) {
-        const auto stab = controller.stabilizer().pushSample(lastValidGrams);
+        const auto stab = stabPtr->pushSample(lastValidGrams);
         if (stab.stabilized) {
           controller.onCompartmentClosedWithStabilizedMass(slotCode, stab, isoNow);
         }

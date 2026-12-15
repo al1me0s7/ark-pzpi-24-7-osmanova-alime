@@ -15,7 +15,7 @@
 Харків 2026
 
 ЗАВДАННЯ
-У межах лабораторної роботи №3 необхідно розробити та реалізувати бізнес-логіку (включно з математичними методами обробки користувацьких даних) і вбудовані функції адміністрування серверної частини програмної системи DoseGuard: рольовий контроль доступу (RBAC), локалізацію та інтернаціоналізацію (UK/EN, часові пояси, системи мір, сортування), відповідність GDPR, резервне копіювання з перевіркою цілісності SHA-256, експорт та імпорт у форматах CSV/JSON, управління TLS-сертифікатами й журнал аудиту. Також потрібно побудувати UML-діаграму діяльності та UML-діаграму взаємодії серверної частини і перевірити роботу автоматизованими тестами.
+У межах лабораторної роботи №3 необхідно розробити та реалізувати бізнес-логіку (включно з математичними методами обробки користувацьких даних) і вбудовані функції адміністрування серверної частини програмної системи DoseGuard: рольовий контроль доступу (RBAC), локалізацію та інтернаціоналізацію (UK/EN, часові пояси, системи мір, сортування), відповідність GDPR, резервне копіювання з перевіркою цілісності HMAC-SHA256, експорт та імпорт у форматах CSV/JSON, управління TLS-сертифікатами й журнал аудиту. Також потрібно побудувати UML-діаграму діяльності та UML-діаграму взаємодії серверної частини і перевірити роботу автоматизованими тестами.
 
 1 ОПИС ІНЖЕНЕРНИХ РІШЕНЬ
 
@@ -25,13 +25,13 @@
 Математична обробка журналу в методі computePatientAdherence підтримує опціональний діапазон (from, to), виключає майбутні події (scheduledForUtc > now) зі знаменника, автоматично зараховує прострочені незавершені події SCHEDULED у пропущені (missedCount), контролює нижню та верхню межі вікна вчасного прийому, обчислює adherencePercent, averageDelayMinutes, stdDevDelayMinutes та рівень дотримання (HIGH >= 80%, MODERATE >= 50%, LOW < 50%, NO_DATA при відсутності подій). Сервіс LlmSummaryService підтримує підключення OpenAI-сумісного API з тайм-аутом і детермінованим резервним шаблоном (deterministic-reference-fallback), а також розширений фільтр заборонених медичних запитів (UK/EN/RU, HTTP 400).
 
 1.2 UML-діаграма діяльності та UML-діаграма взаємодії серверної частини
-Повний життєвий цикл обробки подій прийому ліків на серверній частині (автентифікація JWT та RBAC із поверненням 401/403, валідація DTO через Zod із поверненням 400, а також три окремі гілки операцій: ідемпотентне планування POST /schedule, апаратна телеметрія PATCH /telemetry з перевіркою порога маси 0,1 г та явне ручне підтвердження PATCH /confirm із записом в аудит) відображено на UML-діаграмі діяльності (рисунок 1.1). Наскрізну послідовність чотирьох окремих HTTP-взаємодій між :ESP32 / Client, :Lab3Router, :AdherenceService, :AdminService та :PrismaClient наведено на UML-діаграмі взаємодії (рисунок 1.2).
+Повний життєвий цикл обробки подій прийому ліків на серверній частині (автентифікація JWT та RBAC із поверненням 401/403, валідація DTO через Zod із поверненням 400, а також три окремі гілки операцій: ідемпотентне планування POST /intake-events/schedule, апаратна телеметрія PATCH /telemetry з перевіркою порога маси 0,1 г та явне ручне підтвердження PATCH /confirm із записом в аудит) відображено на UML-діаграмі діяльності (рисунок 1.1). Наскрізну послідовність чотирьох окремих HTTP-взаємодій між :ESP32 / Client, :Lab3Router, :AdherenceService, :AdminService та :PrismaClient наведено на UML-діаграмі взаємодії (рисунок 1.2).
 Рисунок 1.1 - Діаграма діяльності серверної частини системи DoseGuard
 Рисунок 1.2 - Діаграма взаємодії серверної частини системи DoseGuard
 
 1.3 Адміністрування, локалізація, інтернаціоналізація та захист даних
 Автентифікація реалізована через підписані HMAC-SHA256 токени JWT (src/middleware/auth.ts), паролі зберігаються у вигляді хешу scrypt із випадковою сіллю та перевіряються через crypto.timingSafeEqual. Публічний маршрут /auth/register дозволяє реєстрацію лише ролей PATIENT або CAREGIVER (спроба передати ADMIN відхиляється з HTTP 400), а маршрут /auth/login захищено обмежувачем частоти запитів (HTTP 429) і захисними HTTP-заголовками (securityHeaders). Рольовий контроль доступу (requireRoles) обмежує маршрути /admin/* виключно роллю ADMIN (403 Forbidden для інших), а на всіх маршрутах подій, аналітики та LLM діє IDOR-перевірка належності ресурсу користувачеві або наявності активного CaregiverLink (revokedAt == null).
-Модуль I18nService (Додаток А, підрозділ А.4) забезпечує українську та англійську локалізації (UK/EN), форматування дат і часу у UTC та IANA-поясах, роздільну конвертацію METRIC (г/мл), IMPERIAL (oz / imp fl oz = 28,4131 мл) і US (oz / us fl oz = 29,5735 мл) систем мір, локалізоване сортування (Intl.Collator) і метадані напряму тексту. Сервіс AdminService (Додаток А, підрозділ А.3) реалізує керування користувачами (GET/PATCH /admin/users), повну транзакційну GDPR-анонімізацію (з відкликанням CaregiverLink і очищенням медичних даних), резервне копіювання та відновлення БД з перевіркою HMAC-SHA256 (включно з caregiverLinks, auditLogs і certificates), безпечний CSV-експорт із захистом від ін'єкції формул, транзакційний імпорт розкладів JSON, контроль TLS-сертифікатів (включно з /admin/certificates/expiring) та журнал аудиту. Перелік реалізованих маршрутів наведено в таблиці 1.1.
+Модуль I18nService (Додаток А, підрозділ А.4) забезпечує українську та англійську локалізації (UK/EN), форматування дат і часу у UTC та IANA-поясах, роздільну конвертацію METRIC (г/мл), IMPERIAL (oz / imp fl oz = 28,4131 мл) і US (oz / us fl oz = 29,5735 мл) систем мір, локалізоване сортування (Intl.Collator) і метадані напряму тексту. Сервіс AdminService (Додаток А, підрозділ А.3) реалізує керування користувачами (GET/PATCH /admin/users), повну транзакційну GDPR-анонімізацію (з відкликанням CaregiverLink і очищенням медичних даних), резервне копіювання БД (усі 8 сутностей) із підписом HMAC-SHA256 та транзакційне відновлення конфігураційних сутностей (tlsCertificate, medicationSchedule, caregiverLink) після перевірки цілісності, безпечний CSV-експорт із захистом від ін'єкції формул, транзакційний імпорт розкладів JSON, контроль TLS-сертифікатів (включно з /admin/certificates/expiring) та журнал аудиту. Перелік реалізованих маршрутів наведено в таблиці 1.1.
 Таблиця 1.1 - Ендпоінти бізнес-логіки та адміністрування серверної частини
 Метод | Маршрут (/api/v1) | Доступ (RBAC) | Призначення
 POST | /auth/register, /auth/login | Публічний (rate-limit) | Реєстрація PATIENT/CAREGIVER та вхід із JWT
@@ -52,7 +52,7 @@ GET | /admin/audit-logs | Лише ADMIN (403) | Перегляд журналу
 Коректність усіх модулів перевірено інтеграційним набором tests/lab3.test.ts (Vitest + Supertest + Prisma ORM у контейнері Docker проти PostgreSQL 16). Усі 6 комплексних тестових сценаріїв пройдено успішно (tsc --noEmit: 0 помилок, Test Files: 1 passed, Tests: 6 passed): підтверджено блокування самореєстрації ADMIN (400), видачу JWT, RBAC/IDOR (401/403), ідемпотентність подій, направленість дельти маси (<= -0,1 г), перевірку дрейфу часу підтвердження (+/-5 хв) і захист від перезапису (409), автоматичний підрахунок прострочених MISSED та виключення майбутніх подій, багатомовний LLM-фільтр (UK/EN/RU), роздільні системи METRIC/IMPERIAL/US, транзакційну GDPR-анонімізацію, HMAC-SHA256 бекап і відновлення (з відхиленням підміненого пакета), захищене екранування CSV, моніторинг строків TLS та запис подій у журнал аудиту.
 
 ВИСНОВКИ
-У межах лабораторної роботи №3 розроблено та перевірено бізнес-логіку й засоби адміністрування серверної частини програмної системи DoseGuard. Реалізовано ідемпотентний механізм формування подій прийому ліків, роздільний облік апаратної телеметрії та ручного підтвердження, математичні методи оцінювання дотримання режиму (відсоток, середня затримка, стандартне відхилення), захищений LLM-модуль пояснення розкладу, JWT/RBAC, локалізацію та інтернаціоналізацію (UK/EN), GDPR, резервне копіювання SHA-256, експорт/імпорт CSV/JSON, управління TLS-сертифікатами й аудит. Побудовано UML-діаграми діяльності та взаємодії; усі автоматизовані тести пройдено без помилок.
+У межах лабораторної роботи №3 розроблено та перевірено бізнес-логіку й засоби адміністрування серверної частини програмної системи DoseGuard. Реалізовано ідемпотентний механізм формування подій прийому ліків, роздільний облік апаратної телеметрії та ручного підтвердження, математичні методи оцінювання дотримання режиму (відсоток, середня затримка, стандартне відхилення), захищений LLM-модуль пояснення розкладу, JWT/RBAC, локалізацію та інтернаціоналізацію (UK/EN), GDPR, резервне копіювання HMAC-SHA256, експорт/імпорт CSV/JSON, управління TLS-сертифікатами й аудит. Побудовано UML-діаграми діяльності та взаємодії; усі автоматизовані тести пройдено без помилок.
 
 ВИКОРИСТАНІ ДЖЕРЕЛА
 1. Node.js Crypto API Documentation (scrypt, HMAC, SHA-256). URL: https://nodejs.org/api/crypto.html (дата звернення: 14.12.2026).
@@ -505,7 +505,7 @@ GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanov
 149    }
 150  }
 
-А.3 Сервіс адміністрування, GDPR, SHA-256 бекапу та TLS (AdminService)
+А.3 Сервіс адміністрування, GDPR, HMAC-SHA256 бекапу та TLS (AdminService)
 GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/src/services/adminService.ts
 
   1  import crypto from "crypto";
@@ -604,341 +604,413 @@ GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanov
  94        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
  95      }
  96  
- 97      const updated = await this.db.user.update({
- 98        where: { id: targetUserId },
- 99        data: {
-100          ...(input.role !== undefined ? { role: input.role } : {}),
-101          ...(input.isBlocked === true ? { passwordHash: "BLOCKED" } : {}),
-102        },
-103        select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true },
-104      });
-105  
-106      await this.writeAudit(adminUserId, "ADMIN_USER_UPDATED", "User", targetUserId, {
-107        role: input.role,
-108        isBlocked: input.isBlocked,
-109      });
-110      return updated;
-111    }
+ 97      let nextPasswordHash: string | undefined;
+ 98      if (input.isBlocked === true && !existing.passwordHash.startsWith("BLOCKED:")) {
+ 99        nextPasswordHash = `BLOCKED:${existing.passwordHash}`;
+100      } else if (input.isBlocked === false && existing.passwordHash.startsWith("BLOCKED:")) {
+101        nextPasswordHash = existing.passwordHash.slice("BLOCKED:".length);
+102      }
+103  
+104      const updated = await this.db.user.update({
+105        where: { id: targetUserId },
+106        data: {
+107          ...(input.role !== undefined ? { role: input.role } : {}),
+108          ...(nextPasswordHash !== undefined ? { passwordHash: nextPasswordHash } : {}),
+109        },
+110        select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true },
+111      });
 112  
-113    // ---------- GDPR ----------
-114    async exportUserPersonalData(userId: string) {
-115      const user = await this.db.user.findUnique({
-116        where: { id: userId },
-117        select: {
-118          id: true,
-119          email: true,
-120          fullName: true,
-121          role: true,
-122          locale: true,
-123          timezone: true,
-124          unitSystem: true,
-125          createdAt: true,
-126          devices: { include: { compartments: true } },
-127          schedules: true,
-128          intakeEvents: true,
-129          patientLinks: true,
-130          caregiverLinks: true,
-131        },
-132      });
-133      if (!user) {
-134        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
-135      }
-136      await this.writeAudit(userId, "GDPR_DATA_EXPORTED", "User", userId, { exportedAt: new Date().toISOString() });
-137      return { exportedAtUtc: new Date().toISOString(), user };
-138    }
-139  
-140    async anonymizeUserGdpr(userId: string, locale: SupportedLocale) {
-141      const existing = await this.db.user.findUnique({
-142        where: { id: userId },
-143        include: { devices: true },
-144      });
-145      if (!existing) {
-146        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
-147      }
-148  
-149      const now = new Date();
-150      const anonEmail = `deleted-${userId.slice(0, 8)}@anonymized.local`;
-151      const deviceIds = existing.devices.map((d) => d.id);
-152  
-153      await this.db.$transaction(async (tx) => {
-154        await tx.caregiverLink.updateMany({
-155          where: { OR: [{ patientId: userId }, { caregiverId: userId }], revokedAt: null },
-156          data: { revokedAt: now },
-157        });
-158        await tx.intakeEvent.deleteMany({ where: { patientId: userId } });
-159        await tx.medicationSchedule.deleteMany({ where: { patientId: userId } });
-160        if (deviceIds.length > 0) {
-161          await tx.compartment.updateMany({
-162            where: { deviceId: { in: deviceIds } },
-163            data: { medicationName: "ANONYMIZED" },
-164          });
-165        }
-166        await tx.user.update({
-167          where: { id: userId },
-168          data: {
-169            email: anonEmail,
-170            fullName: "Anonymized User",
-171            passwordHash: "REVOKED",
-172          },
-173        });
-174        await tx.auditLog.create({
+113      await this.writeAudit(adminUserId, "ADMIN_USER_UPDATED", "User", targetUserId, {
+114        role: input.role,
+115        isBlocked: input.isBlocked,
+116      });
+117      return updated;
+118    }
+119  
+120    // ---------- GDPR ----------
+121    async exportUserPersonalData(userId: string) {
+122      const user = await this.db.user.findUnique({
+123        where: { id: userId },
+124        select: {
+125          id: true,
+126          email: true,
+127          fullName: true,
+128          role: true,
+129          locale: true,
+130          timezone: true,
+131          unitSystem: true,
+132          createdAt: true,
+133          devices: { include: { compartments: true } },
+134          schedules: true,
+135          intakeEvents: true,
+136          patientLinks: true,
+137          caregiverLinks: true,
+138        },
+139      });
+140      if (!user) {
+141        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
+142      }
+143      await this.writeAudit(userId, "GDPR_DATA_EXPORTED", "User", userId, { exportedAt: new Date().toISOString() });
+144      return { exportedAtUtc: new Date().toISOString(), user };
+145    }
+146  
+147    async anonymizeUserGdpr(userId: string, locale: SupportedLocale) {
+148      const existing = await this.db.user.findUnique({
+149        where: { id: userId },
+150        include: { devices: true },
+151      });
+152      if (!existing) {
+153        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
+154      }
+155  
+156      const now = new Date();
+157      const anonEmail = `deleted-${userId.slice(0, 8)}@anonymized.local`;
+158      const deviceIds = existing.devices.map((d) => d.id);
+159  
+160      await this.db.$transaction(async (tx) => {
+161        await tx.caregiverLink.updateMany({
+162          where: { OR: [{ patientId: userId }, { caregiverId: userId }], revokedAt: null },
+163          data: { revokedAt: now },
+164        });
+165        await tx.intakeEvent.deleteMany({ where: { patientId: userId } });
+166        await tx.medicationSchedule.deleteMany({ where: { patientId: userId } });
+167        if (deviceIds.length > 0) {
+168          await tx.compartment.updateMany({
+169            where: { deviceId: { in: deviceIds } },
+170            data: { medicationName: "ANONYMIZED" },
+171          });
+172        }
+173        await tx.user.update({
+174          where: { id: userId },
 175          data: {
-176            actorUserId: userId,
-177            action: "GDPR_USER_ANONYMIZED",
-178            entityType: "User",
-179            entityId: userId,
-180            detailsJson: JSON.stringify({ reason: "Right to erasure", anonymizedAt: now.toISOString() }),
-181          },
-182        });
-183      });
-184  
-185      return { status: "ANONYMIZED", message: this.i18n.translate(locale, "gdpr_deleted") };
-186    }
-187  
-188    // ---------- HMAC-SHA256 Backup, Verification & Restore ----------
-189    async createHmacBackup(adminUserId: string): Promise<BackupEnvelope> {
-190      const [
-191        users,
-192        devices,
-193        compartments,
-194        schedules,
-195        intakeEvents,
-196        caregiverLinks,
-197        certificates,
-198        auditLogs,
-199      ] = await Promise.all([
-200        this.db.user.findMany({
-201          select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true, unitSystem: true },
-202        }),
-203        this.db.pillboxDevice.findMany(),
-204        this.db.compartment.findMany(),
-205        this.db.medicationSchedule.findMany(),
-206        this.db.intakeEvent.findMany(),
-207        this.db.caregiverLink.findMany(),
-208        this.db.tlsCertificate.findMany(),
-209        this.db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT }),
-210      ]);
-211  
-212      const payload = {
-213        users,
-214        devices,
-215        compartments,
-216        schedules,
-217        intakeEvents,
-218        caregiverLinks,
-219        certificates,
-220        auditLogs,
-221      };
-222      const canonicalJson = JSON.stringify(payload);
-223      const hmacSha256 = crypto
-224        .createHmac("sha256", getBackupHmacSecret())
-225        .update(canonicalJson)
-226        .digest("hex");
-227  
-228      const totalRecords =
-229        users.length +
-230        devices.length +
-231        compartments.length +
-232        schedules.length +
-233        intakeEvents.length +
-234        caregiverLinks.length +
-235        certificates.length +
-236        auditLogs.length;
-237  
-238      await this.writeAudit(adminUserId, "SYSTEM_BACKUP_CREATED", "System", adminUserId, {
-239        hmacSha256,
-240        totalRecords,
-241      });
-242  
-243      return {
-244        generatedAtUtc: new Date().toISOString(),
-245        hmacSha256,
-246        counts: {
-247          users: users.length,
-248          devices: devices.length,
-249          compartments: compartments.length,
-250          schedules: schedules.length,
-251          intakeEvents: intakeEvents.length,
-252          caregiverLinks: caregiverLinks.length,
-253          certificates: certificates.length,
-254          auditLogs: auditLogs.length,
-255        },
-256        payload,
-257      };
-258    }
-259  
-260    verifyBackupIntegrity(envelope: BackupEnvelope): boolean {
-261      const recalculated = crypto
-262        .createHmac("sha256", getBackupHmacSecret())
-263        .update(JSON.stringify(envelope.payload))
-264        .digest("hex");
-265      const a = Buffer.from(recalculated, "hex");
-266      const b = Buffer.from(envelope.hmacSha256, "hex");
-267      return a.length === b.length && crypto.timingSafeEqual(a, b);
-268    }
-269  
-270    async restoreFromBackup(adminUserId: string, envelope: BackupEnvelope) {
-271      if (!this.verifyBackupIntegrity(envelope)) {
-272        throw new AppError(HTTP_STATUS.BAD_REQUEST, "Backup HMAC-SHA256 integrity verification failed");
-273      }
-274  
-275      const certificates = (envelope.payload.certificates ?? []) as Array<{
-276        id: string;
-277        managedByUserId?: string | null;
-278        commonName: string;
-279        fingerprintSha256: string;
-280        validFrom: string;
-281        validTo: string;
-282        status: string;
-283      }>;
-284  
-285      let restoredCertificates = 0;
-286      await this.db.$transaction(async (tx) => {
-287        for (const cert of certificates) {
-288          await tx.tlsCertificate.upsert({
-289            where: { fingerprintSha256: cert.fingerprintSha256 },
-290            update: {
-291              commonName: cert.commonName,
-292              validFrom: new Date(cert.validFrom),
-293              validTo: new Date(cert.validTo),
-294              status: cert.status,
-295            },
-296            create: {
-297              id: cert.id,
-298              managedByUserId: cert.managedByUserId ?? adminUserId,
-299              commonName: cert.commonName,
-300              fingerprintSha256: cert.fingerprintSha256,
-301              validFrom: new Date(cert.validFrom),
-302              validTo: new Date(cert.validTo),
-303              status: cert.status,
-304            },
-305          });
-306          restoredCertificates++;
-307        }
-308        await tx.auditLog.create({
-309          data: {
-310            actorUserId: adminUserId,
-311            action: "SYSTEM_BACKUP_RESTORED",
-312            entityType: "System",
-313            entityId: adminUserId,
-314            detailsJson: JSON.stringify({ restoredCertificates, backupTimestamp: envelope.generatedAtUtc }),
-315          },
-316        });
-317      });
-318  
-319      return { status: "RESTORED", restoredCertificates };
-320    }
-321  
-322    // ---------- CSV & JSON Export / Import ----------
-323    async exportIntakeEvents(
-324      format: "csv" | "json",
-325      filters?: { patientId?: string; from?: Date; to?: Date }
-326    ) {
-327      const events = await this.db.intakeEvent.findMany({
-328        where: {
-329          ...(filters?.patientId ? { patientId: filters.patientId } : {}),
-330          ...(filters?.from || filters?.to
-331            ? {
-332                scheduledForUtc: {
-333                  ...(filters.from ? { gte: filters.from } : {}),
-334                  ...(filters.to ? { lte: filters.to } : {}),
-335                },
-336              }
-337            : {}),
-338        },
-339        orderBy: { scheduledForUtc: "asc" },
-340      });
-341      if (format === "json") {
-342        return { contentType: "application/json", body: JSON.stringify(events, null, 2) };
-343      }
-344      const header = "id,patientId,compartmentId,scheduledForUtc,status,massDeltaGrams,confirmationSource";
-345      const rows = events.map((e) =>
-346        [
-347          escapeCsvField(e.id),
-348          escapeCsvField(e.patientId),
-349          escapeCsvField(e.compartmentId),
-350          escapeCsvField(e.scheduledForUtc.toISOString()),
-351          escapeCsvField(e.status),
-352          escapeCsvField(e.massDeltaGrams ?? ""),
-353          escapeCsvField(e.confirmationSource),
-354        ].join(",")
-355      );
-356      return { contentType: "text/csv; charset=utf-8", body: [header, ...rows].join("\n") };
-357    }
-358  
-359    async importSchedulesJson(
-360      adminUserId: string,
-361      items: Array<{
-362        patientId: string;
-363        compartmentId: string;
-364        timeOfDay: string;
-365        daysOfWeek: string;
-366        gracePeriodMinutes: number;
-367      }>
-368    ) {
-369      const created = await this.db.$transaction(
-370        items.map((item) => this.db.medicationSchedule.create({ data: item }))
-371      );
-372      await this.writeAudit(adminUserId, "SCHEDULES_IMPORTED", "MedicationSchedule", adminUserId, {
-373        importedCount: created.length,
-374      });
-375      return { importedCount: created.length };
-376    }
-377  
-378    // ---------- TLS Certificates ----------
-379    async registerCertificate(
-380      adminUserId: string,
-381      input: { commonName: string; fingerprintSha256: string; validFrom: Date; validTo: Date }
-382    ) {
-383      const cert = await this.db.tlsCertificate.create({
-384        data: {
-385          managedByUserId: adminUserId,
-386          commonName: input.commonName,
-387          fingerprintSha256: input.fingerprintSha256.toLowerCase(),
-388          validFrom: input.validFrom,
-389          validTo: input.validTo,
-390          status: "ACTIVE",
-391        },
-392      });
-393      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REGISTERED", "TlsCertificate", cert.id, {
-394        commonName: cert.commonName,
-395      });
-396      return cert;
-397    }
-398  
-399    async revokeCertificate(adminUserId: string, certId: string) {
-400      const updated = await this.db.tlsCertificate.update({
-401        where: { id: certId },
-402        data: { status: "REVOKED" },
-403      });
-404      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REVOKED", "TlsCertificate", certId, {
-405        commonName: updated.commonName,
-406      });
-407      return updated;
-408    }
-409  
-410    async listCertificates() {
-411      return this.db.tlsCertificate.findMany({ orderBy: { createdAt: "desc" } });
-412    }
-413  
-414    async listExpiringCertificates(days: number = DOMAIN_LIMITS.DEFAULT_CERT_EXPIRY_DAYS) {
-415      const cutoff = new Date(Date.now() + days * DOMAIN_LIMITS.MILLISECONDS_PER_DAY);
-416      return this.db.tlsCertificate.findMany({
-417        where: {
-418          status: "ACTIVE",
-419          validTo: { lte: cutoff },
-420        },
-421        orderBy: { validTo: "asc" },
-422      });
-423    }
-424  
-425    async listAuditLogs() {
-426      return this.db.auditLog.findMany({
-427        orderBy: { createdAt: "desc" },
-428        take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT,
-429      });
-430    }
-431  }
+176            email: anonEmail,
+177            fullName: "Anonymized User",
+178            passwordHash: "REVOKED",
+179          },
+180        });
+181        await tx.auditLog.create({
+182          data: {
+183            actorUserId: userId,
+184            action: "GDPR_USER_ANONYMIZED",
+185            entityType: "User",
+186            entityId: userId,
+187            detailsJson: JSON.stringify({ reason: "Right to erasure", anonymizedAt: now.toISOString() }),
+188          },
+189        });
+190      });
+191  
+192      return { status: "ANONYMIZED", message: this.i18n.translate(locale, "gdpr_deleted") };
+193    }
+194  
+195    // ---------- HMAC-SHA256 Backup, Verification & Restore ----------
+196    async createHmacBackup(adminUserId: string): Promise<BackupEnvelope> {
+197      const [
+198        users,
+199        devices,
+200        compartments,
+201        schedules,
+202        intakeEvents,
+203        caregiverLinks,
+204        certificates,
+205        auditLogs,
+206      ] = await Promise.all([
+207        this.db.user.findMany({
+208          select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true, unitSystem: true },
+209        }),
+210        this.db.pillboxDevice.findMany(),
+211        this.db.compartment.findMany(),
+212        this.db.medicationSchedule.findMany(),
+213        this.db.intakeEvent.findMany(),
+214        this.db.caregiverLink.findMany(),
+215        this.db.tlsCertificate.findMany(),
+216        this.db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT }),
+217      ]);
+218  
+219      const payload = {
+220        users,
+221        devices,
+222        compartments,
+223        schedules,
+224        intakeEvents,
+225        caregiverLinks,
+226        certificates,
+227        auditLogs,
+228      };
+229      const canonicalJson = JSON.stringify(payload);
+230      const hmacSha256 = crypto
+231        .createHmac("sha256", getBackupHmacSecret())
+232        .update(canonicalJson)
+233        .digest("hex");
+234  
+235      const totalRecords =
+236        users.length +
+237        devices.length +
+238        compartments.length +
+239        schedules.length +
+240        intakeEvents.length +
+241        caregiverLinks.length +
+242        certificates.length +
+243        auditLogs.length;
+244  
+245      await this.writeAudit(adminUserId, "SYSTEM_BACKUP_CREATED", "System", adminUserId, {
+246        hmacSha256,
+247        totalRecords,
+248      });
+249  
+250      return {
+251        generatedAtUtc: new Date().toISOString(),
+252        hmacSha256,
+253        counts: {
+254          users: users.length,
+255          devices: devices.length,
+256          compartments: compartments.length,
+257          schedules: schedules.length,
+258          intakeEvents: intakeEvents.length,
+259          caregiverLinks: caregiverLinks.length,
+260          certificates: certificates.length,
+261          auditLogs: auditLogs.length,
+262        },
+263        payload,
+264      };
+265    }
+266  
+267    verifyBackupIntegrity(envelope: BackupEnvelope): boolean {
+268      const recalculated = crypto
+269        .createHmac("sha256", getBackupHmacSecret())
+270        .update(JSON.stringify(envelope.payload))
+271        .digest("hex");
+272      const a = Buffer.from(recalculated, "hex");
+273      const b = Buffer.from(envelope.hmacSha256, "hex");
+274      return a.length === b.length && crypto.timingSafeEqual(a, b);
+275    }
+276  
+277    async restoreFromBackup(adminUserId: string, envelope: BackupEnvelope) {
+278      if (!this.verifyBackupIntegrity(envelope)) {
+279        throw new AppError(HTTP_STATUS.BAD_REQUEST, "Backup HMAC-SHA256 integrity verification failed");
+280      }
+281  
+282      const certificates = (envelope.payload.certificates ?? []) as Array<{
+283        id: string;
+284        managedByUserId?: string | null;
+285        commonName: string;
+286        fingerprintSha256: string;
+287        validFrom: string;
+288        validTo: string;
+289        status: string;
+290      }>;
+291      const schedules = (envelope.payload.schedules ?? []) as Array<{
+292        id: string;
+293        patientId: string;
+294        compartmentId: string;
+295        timeOfDay: string;
+296        daysOfWeek: string;
+297        gracePeriodMinutes: number;
+298        isActive: boolean;
+299      }>;
+300      const caregiverLinks = (envelope.payload.caregiverLinks ?? []) as Array<{
+301        id: string;
+302        patientId: string;
+303        caregiverId: string;
+304        canEditSchedule: boolean;
+305        canViewLogs: boolean;
+306        revokedAt?: string | null;
+307      }>;
+308  
+309      let restoredCertificates = 0;
+310      let restoredSchedules = 0;
+311      let restoredCaregiverLinks = 0;
+312  
+313      await this.db.$transaction(async (tx) => {
+314        for (const cert of certificates) {
+315          await tx.tlsCertificate.upsert({
+316            where: { fingerprintSha256: cert.fingerprintSha256 },
+317            update: {
+318              commonName: cert.commonName,
+319              validFrom: new Date(cert.validFrom),
+320              validTo: new Date(cert.validTo),
+321              status: cert.status,
+322            },
+323            create: {
+324              id: cert.id,
+325              managedByUserId: cert.managedByUserId ?? adminUserId,
+326              commonName: cert.commonName,
+327              fingerprintSha256: cert.fingerprintSha256,
+328              validFrom: new Date(cert.validFrom),
+329              validTo: new Date(cert.validTo),
+330              status: cert.status,
+331            },
+332          });
+333          restoredCertificates++;
+334        }
+335        for (const sc of schedules) {
+336          await tx.medicationSchedule.upsert({
+337            where: { id: sc.id },
+338            update: {
+339              timeOfDay: sc.timeOfDay,
+340              daysOfWeek: sc.daysOfWeek,
+341              gracePeriodMinutes: sc.gracePeriodMinutes,
+342              isActive: sc.isActive,
+343            },
+344            create: {
+345              id: sc.id,
+346              patientId: sc.patientId,
+347              compartmentId: sc.compartmentId,
+348              timeOfDay: sc.timeOfDay,
+349              daysOfWeek: sc.daysOfWeek,
+350              gracePeriodMinutes: sc.gracePeriodMinutes,
+351              isActive: sc.isActive,
+352            },
+353          });
+354          restoredSchedules++;
+355        }
+356        for (const link of caregiverLinks) {
+357          await tx.caregiverLink.upsert({
+358            where: { patientId_caregiverId: { patientId: link.patientId, caregiverId: link.caregiverId } },
+359            update: {
+360              canEditSchedule: link.canEditSchedule,
+361              canViewLogs: link.canViewLogs,
+362              revokedAt: link.revokedAt ? new Date(link.revokedAt) : null,
+363            },
+364            create: {
+365              id: link.id,
+366              patientId: link.patientId,
+367              caregiverId: link.caregiverId,
+368              canEditSchedule: link.canEditSchedule,
+369              canViewLogs: link.canViewLogs,
+370              revokedAt: link.revokedAt ? new Date(link.revokedAt) : null,
+371            },
+372          });
+373          restoredCaregiverLinks++;
+374        }
+375        await tx.auditLog.create({
+376          data: {
+377            actorUserId: adminUserId,
+378            action: "SYSTEM_BACKUP_RESTORED",
+379            entityType: "System",
+380            entityId: adminUserId,
+381            detailsJson: JSON.stringify({
+382              restoredCertificates,
+383              restoredSchedules,
+384              restoredCaregiverLinks,
+385              backupTimestamp: envelope.generatedAtUtc,
+386            }),
+387          },
+388        });
+389      });
+390  
+391      return { status: "RESTORED", restoredCertificates, restoredSchedules, restoredCaregiverLinks };
+392    }
+393  
+394    // ---------- CSV & JSON Export / Import ----------
+395    async exportIntakeEvents(
+396      format: "csv" | "json",
+397      filters?: { patientId?: string; from?: Date; to?: Date }
+398    ) {
+399      const events = await this.db.intakeEvent.findMany({
+400        where: {
+401          ...(filters?.patientId ? { patientId: filters.patientId } : {}),
+402          ...(filters?.from || filters?.to
+403            ? {
+404                scheduledForUtc: {
+405                  ...(filters.from ? { gte: filters.from } : {}),
+406                  ...(filters.to ? { lte: filters.to } : {}),
+407                },
+408              }
+409            : {}),
+410        },
+411        orderBy: { scheduledForUtc: "asc" },
+412      });
+413      if (format === "json") {
+414        return { contentType: "application/json", body: JSON.stringify(events, null, 2) };
+415      }
+416      const header = "id,patientId,compartmentId,scheduledForUtc,status,massDeltaGrams,confirmationSource";
+417      const rows = events.map((e) =>
+418        [
+419          escapeCsvField(e.id),
+420          escapeCsvField(e.patientId),
+421          escapeCsvField(e.compartmentId),
+422          escapeCsvField(e.scheduledForUtc.toISOString()),
+423          escapeCsvField(e.status),
+424          escapeCsvField(e.massDeltaGrams ?? ""),
+425          escapeCsvField(e.confirmationSource),
+426        ].join(",")
+427      );
+428      return { contentType: "text/csv; charset=utf-8", body: [header, ...rows].join("\n") };
+429    }
+430  
+431    async importSchedulesJson(
+432      adminUserId: string,
+433      items: Array<{
+434        patientId: string;
+435        compartmentId: string;
+436        timeOfDay: string;
+437        daysOfWeek: string;
+438        gracePeriodMinutes: number;
+439      }>
+440    ) {
+441      const created = await this.db.$transaction(
+442        items.map((item) => this.db.medicationSchedule.create({ data: item }))
+443      );
+444      await this.writeAudit(adminUserId, "SCHEDULES_IMPORTED", "MedicationSchedule", adminUserId, {
+445        importedCount: created.length,
+446      });
+447      return { importedCount: created.length };
+448    }
+449  
+450    // ---------- TLS Certificates ----------
+451    async registerCertificate(
+452      adminUserId: string,
+453      input: { commonName: string; fingerprintSha256: string; validFrom: Date; validTo: Date }
+454    ) {
+455      const cert = await this.db.tlsCertificate.create({
+456        data: {
+457          managedByUserId: adminUserId,
+458          commonName: input.commonName,
+459          fingerprintSha256: input.fingerprintSha256.toLowerCase(),
+460          validFrom: input.validFrom,
+461          validTo: input.validTo,
+462          status: "ACTIVE",
+463        },
+464      });
+465      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REGISTERED", "TlsCertificate", cert.id, {
+466        commonName: cert.commonName,
+467      });
+468      return cert;
+469    }
+470  
+471    async revokeCertificate(adminUserId: string, certId: string) {
+472      const updated = await this.db.tlsCertificate.update({
+473        where: { id: certId },
+474        data: { status: "REVOKED" },
+475      });
+476      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REVOKED", "TlsCertificate", certId, {
+477        commonName: updated.commonName,
+478      });
+479      return updated;
+480    }
+481  
+482    async listCertificates() {
+483      return this.db.tlsCertificate.findMany({ orderBy: { createdAt: "desc" } });
+484    }
+485  
+486    async listExpiringCertificates(days: number = DOMAIN_LIMITS.DEFAULT_CERT_EXPIRY_DAYS) {
+487      const cutoff = new Date(Date.now() + days * DOMAIN_LIMITS.MILLISECONDS_PER_DAY);
+488      return this.db.tlsCertificate.findMany({
+489        where: {
+490          status: "ACTIVE",
+491          validTo: { lte: cutoff },
+492        },
+493        orderBy: { validTo: "asc" },
+494      });
+495    }
+496  
+497    async listAuditLogs() {
+498      return this.db.auditLog.findMany({
+499        orderBy: { createdAt: "desc" },
+500        take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT,
+501      });
+502    }
+503  }
 
 А.4 Сервіс локалізації та інтернаціоналізації (I18nService)
 GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/src/services/i18nService.ts

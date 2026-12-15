@@ -106,7 +106,7 @@ export function createLab3Router(db: PrismaClient): Router {
       if (!user) {
         throw new AppError(HTTP_STATUS.UNAUTHORIZED, "Invalid email or password");
       }
-      if (user.passwordHash === "REVOKED" || user.passwordHash === "BLOCKED") {
+      if (user.passwordHash === "REVOKED" || user.passwordHash.startsWith("BLOCKED:")) {
         throw new AppError(HTTP_STATUS.FORBIDDEN, "User account is disabled or anonymized");
       }
       if (!verifyPassword(dto.password, user.passwordHash)) {
