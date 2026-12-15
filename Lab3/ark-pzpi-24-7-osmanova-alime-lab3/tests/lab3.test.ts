@@ -158,6 +158,25 @@ describe("DoseGuard Lab 3 Business Logic and Administration", () => {
       .set("Authorization", `Bearer ${patientToken}`)
       .send({ deviceOpenedAt: "2026-12-15T06:02:00.000Z", massDeltaGrams: -0.4 });
 
+    // Event 3: confirmed with 25 min delay (> 15 min gracePeriod -> confirmedDelayedCount = 1, stdDev = 10)
+    const e3 = await request(app)
+      .post(`${API}/intake-events/schedule`)
+      .set("Authorization", `Bearer ${patientToken}`)
+      .send({
+        scheduleId,
+        compartmentId,
+        patientId,
+        slotCode: "A1",
+        scheduledForUtc: "2026-12-16T06:00:00.000Z",
+      });
+    expect(e3.status).toBe(HTTP_STATUS.CREATED);
+    const conf3 = await request(app)
+      .patch(`${API}/intake-events/${e3.body.event.id}/confirm`)
+      .set("Authorization", `Bearer ${patientToken}`)
+      .send({ confirmedAt: "2026-12-16T06:25:00.000Z", source: "APP" });
+    expect(conf3.status).toBe(HTTP_STATUS.OK);
+    expect(conf3.body.status).toBe("CONFIRMED");
+
     // Grant caregiver access and verify caregiver can read adherence aggregates
     await prisma.caregiverLink.create({
       data: { patientId, caregiverId, canViewLogs: true, canEditSchedule: false },
@@ -167,12 +186,14 @@ describe("DoseGuard Lab 3 Business Logic and Administration", () => {
       .get(`${API}/patients/${patientId}/adherence`)
       .set("Authorization", `Bearer ${caregiverToken}`);
     expect(stats.status).toBe(HTTP_STATUS.OK);
-    expect(stats.body.totalEvents).toBe(2);
+    expect(stats.body.totalEvents).toBe(3);
     expect(stats.body.confirmedOnTimeCount).toBe(1);
+    expect(stats.body.confirmedDelayedCount).toBe(1);
     expect(stats.body.unconfirmedDeviceCount).toBe(1);
-    expect(stats.body.adherencePercent).toBe(50);
-    expect(stats.body.averageDelayMinutes).toBe(5);
-    expect(stats.body.adherenceLevel).toBe("MODERATE");
+    expect(stats.body.adherencePercent).toBe(33.3);
+    expect(stats.body.averageDelayMinutes).toBe(15);
+    expect(stats.body.stdDevDelayMinutes).toBe(10);
+    expect(stats.body.adherenceLevel).toBe("LOW");
   });
 
   it("generates UK/EN LLM schedule summary and blocks dosage/medication change prompts", async () => {

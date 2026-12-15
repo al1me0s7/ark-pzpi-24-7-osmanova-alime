@@ -214,4 +214,26 @@ describe("DoseGuard Lab 2 Database and REST API", () => {
     expect(listCerts.status).toBe(HTTP_STATUS.OK);
     expect(listCerts.body.length).toBeGreaterThanOrEqual(1);
   });
+
+  it("returns 404 for unknown user ID and supports schedule deletion", async () => {
+    const missingRes = await request(app).get(`${API}/users/non-existent-user-id`);
+    expect(missingRes.status).toBe(HTTP_STATUS.NOT_FOUND);
+
+    const tempSched = await request(app).post(`${API}/schedules`).send({
+      patientId,
+      compartmentId,
+      timeOfDay: "21:15",
+      daysOfWeek: "1,3,5",
+      gracePeriodMinutes: 10,
+    });
+    expect(tempSched.status).toBe(HTTP_STATUS.CREATED);
+    const tempId = tempSched.body.id as string;
+
+    const delRes = await request(app).delete(`${API}/schedules/${tempId}`);
+    expect(delRes.status).toBe(HTTP_STATUS.NO_CONTENT);
+
+    const listAfter = await request(app).get(`${API}/schedules?patientId=${patientId}`);
+    expect(listAfter.status).toBe(HTTP_STATUS.OK);
+    expect(listAfter.body.some((s: { id: string }) => s.id === tempId)).toBe(false);
+  });
 });
