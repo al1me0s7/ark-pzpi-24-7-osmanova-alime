@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <Wire.h>
+#include <ctime>
 #include "HX711.h"
 
 #include "config.hpp"
@@ -13,24 +14,29 @@ namespace {
 
 constexpr const char* WIFI_SSID = "Wokwi-GUEST";
 constexpr const char* WIFI_PASSWORD = "";
-constexpr const char* DEVICE_JWT_TOKEN = "eyJhbGciOiJIUzI1NiJ9.device-demo-token";
 constexpr float HX711_CALIBRATION_FACTOR = 420.0f;
 
-// Example Root CA PEM placeholder (replace with production CA certificate)
+// Default RFC 4122 UUIDs (overridable via Serial CLI commands SET_API / SET_TOKEN / SET_SLOT)
+constexpr const char* DEFAULT_PATIENT_UUID = "11111111-1111-4111-8111-111111111111";
+constexpr const char* DEFAULT_COMP_A1_UUID = "22222222-2222-4222-8222-222222222221";
+constexpr const char* DEFAULT_COMP_A2_UUID = "22222222-2222-4222-8222-222222222222";
+constexpr const char* DEFAULT_SCHED_A1_UUID = "33333333-3333-4333-8333-333333333331";
+
+// Root CA PEM placeholder (replace with deployment CA PEM; Wokwi testbed uses explicit flag)
 constexpr const char* DOSEGUARD_ROOT_CA_PEM =
     "-----BEGIN CERTIFICATE-----\n"
     "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n"
     "-----END CERTIFICATE-----\n";
 
+// Note: Wokwi provides DS1307 I2C (0x68) which is register-compatible with DS3231 target hardware
 RTC_DS1307 rtc;
 HX711 scale;
 doseguard::PillboxController controller;
 
 bool prevReedA1Open = false;
 bool prevReedA2Open = false;
-bool awaitingStabilization = false;
+bool ntpSynced = false;
 double lastValidGrams = 0.0;
-char lastClosedSlot[8] = "A1";
 char serialBuf[128] = {};
 std::size_t serialIdx = 0;
 
@@ -47,9 +53,14 @@ void formatUtcIso(const DateTime& dt, char* out, std::size_t outSize) {
       dt.second());
 }
 
-bool sendEventOverHttps(const doseguard::TelemetryEvent& evt) {
+std::uint8_t toIsoDayOfWeek(const DateTime& dt) {
+  const std::uint8_t dow = dt.dayOfTheWeek(); // 0=Sun..6=Sat
+  return (dow == 0) ? 7 : dow;
+}
+
+doseguard::TransportOutcome sendEventOverHttps(const doseguard::TelemetryEvent& evt) {
   if (WiFi.status() != WL_CONNECTED || !controller.tlsConfig().isValid()) {
-    return false;
+    return doseguard::TransportOutcome::RETRYABLE_ERROR;
   }
 
   WiFiClientSecure secureClient;
@@ -59,50 +70,52 @@ bool sendEventOverHttps(const doseguard::TelemetryEvent& evt) {
     secureClient.setCACert(controller.tlsConfig().rootCaPem);
   }
 
-  HTTPClient http;
-  std::string url = controller.tlsConfig().apiBaseUrl.data;
-  std::string payload;
+  char urlBuf[256];
+  char payloadBuf[512];
+  char authBuf[160];
   bool usePatch = false;
 
   if (evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
-    url += "/intake-events/schedule";
-    payload = doseguard::JsonContractSerializer::toSchedulePayload(evt);
+    std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/schedule", controller.tlsConfig().apiBaseUrl.data);
+    doseguard::JsonContractSerializer::writeSchedulePayload(evt, payloadBuf, sizeof(payloadBuf));
   } else if (evt.kind == doseguard::EventKind::MANUAL_CONFIRMED) {
-    url += "/intake-events/";
-    url += evt.eventId.data;
-    url += "/confirm";
-    payload = doseguard::JsonContractSerializer::toConfirmPayload(evt);
+    if (evt.eventId.empty()) {
+      return doseguard::TransportOutcome::RETRYABLE_ERROR;
+    }
+    std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/confirm", controller.tlsConfig().apiBaseUrl.data, evt.eventId.data);
+    doseguard::JsonContractSerializer::writeConfirmPayload(evt, payloadBuf, sizeof(payloadBuf));
     usePatch = true;
   } else {
-    url += "/intake-events/";
-    url += evt.eventId.data;
-    url += "/telemetry";
-    payload = doseguard::JsonContractSerializer::toTelemetryPayload(evt);
+    if (evt.eventId.empty()) {
+      return doseguard::TransportOutcome::RETRYABLE_ERROR;
+    }
+    std::snprintf(urlBuf, sizeof(urlBuf), "%s/intake-events/%s/telemetry", controller.tlsConfig().apiBaseUrl.data, evt.eventId.data);
+    doseguard::JsonContractSerializer::writeTelemetryPayload(evt, payloadBuf, sizeof(payloadBuf));
     usePatch = true;
   }
 
+  HTTPClient http;
   http.setTimeout(doseguard::net::HTTP_TIMEOUT_MS);
-  if (!http.begin(secureClient, url.c_str())) {
-    return false;
+  if (!http.begin(secureClient, urlBuf)) {
+    return doseguard::TransportOutcome::RETRYABLE_ERROR;
   }
   http.addHeader("Content-Type", "application/json");
   if (controller.tlsConfig().hasAuthToken()) {
-    std::string authHeader = "Bearer ";
-    authHeader += controller.tlsConfig().bearerToken.data;
-    http.addHeader("Authorization", authHeader.c_str());
+    std::snprintf(authBuf, sizeof(authBuf), "Bearer %s", controller.tlsConfig().bearerToken.data);
+    http.addHeader("Authorization", authBuf);
   }
 
-  const int code = usePatch ? http.PATCH(payload.c_str()) : http.POST(payload.c_str());
+  const int code = usePatch ? http.PATCH(payloadBuf) : http.POST(payloadBuf);
   if (code >= 200 && code < 300 && evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
     const String respBody = http.getString();
     char serverEventId[doseguard::limits::MAX_TEXT_LEN] = {};
     if (doseguard::JsonContractSerializer::extractServerEventId(
             respBody.c_str(), serverEventId, sizeof(serverEventId))) {
-      controller.setActiveEventId(serverEventId);
+      controller.setSlotActiveEventId(evt.slotCode.data, serverEventId);
     }
   }
   http.end();
-  return (code >= 200 && code < 300);
+  return doseguard::classifyHttpStatus(code);
 }
 
 void syncHardwareIndicators() {
@@ -149,35 +162,46 @@ void setup() {
   pinMode(doseguard::pins::LED_SLOT_A2, OUTPUT);
   pinMode(doseguard::pins::BUZZER, OUTPUT);
 
-  rtc.begin();
+  if (!rtc.begin()) {
+    Serial.println("[DoseGuard] WARN: RTC module not detected on I2C 0x68.");
+  } else if (!rtc.isrunning()) {
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+
   scale.begin(doseguard::pins::HX711_DT, doseguard::pins::HX711_SCK);
   scale.set_scale(HX711_CALIBRATION_FACTOR);
   scale.tare();
 
-  controller.configureSlot("A1", "comp-a1", "Vitamin D3", 10.0);
-  controller.configureSlot("A2", "comp-a2", "Magnesium B6", 12.4);
+  controller.configureSlot("A1", DEFAULT_COMP_A1_UUID, "Vitamin D3", 10.0);
+  controller.configureSlot("A2", DEFAULT_COMP_A2_UUID, "Magnesium B6", 12.4);
 
   doseguard::LocalSchedule morning;
-  morning.scheduleId.assign("sched-morning-a1");
-  morning.compartmentId.assign("comp-a1");
-  morning.patientId.assign("patient-01");
+  morning.scheduleId.assign(DEFAULT_SCHED_A1_UUID);
+  morning.compartmentId.assign(DEFAULT_COMP_A1_UUID);
+  morning.patientId.assign(DEFAULT_PATIENT_UUID);
   morning.slotCode.assign("A1");
   morning.hourUtc = 8;
   morning.minuteUtc = 0;
+  morning.daysOfWeekMask = 0x7F;
   controller.addSchedule(morning);
 
   controller.tlsConfig().rootCaPem = DOSEGUARD_ROOT_CA_PEM;
-  controller.tlsConfig().bearerToken.assign(DEVICE_JWT_TOKEN);
   controller.tlsConfig().allowInsecureTestbed = doseguard::net::ALLOW_INSECURE_TESTBED_TLS;
   controller.setTransport(sendEventOverHttps);
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.println("[DoseGuard] ESP32 smart pillbox initialized.");
+  Serial.println("[DoseGuard] ESP32 smart pillbox initialized (use Serial CLI SET_API / SET_TOKEN).");
 }
 
 void loop() {
   const std::uint32_t nowMs = millis();
+
+  if (WiFi.status() == WL_CONNECTED && !ntpSynced) {
+    configTime(0, 0, doseguard::net::NTP_SERVER);
+    ntpSynced = true;
+  }
+
   const DateTime dt = rtc.now();
   char isoNow[32];
   formatUtcIso(dt, isoNow, sizeof(isoNow));
@@ -203,8 +227,9 @@ void loop() {
     return;
   }
 
-  // 3. Evaluate local DS3231 schedule with idempotency deduplication
-  if (controller.evaluateLocalSchedule(dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute()) > 0) {
+  // 3. Evaluate local RTC schedule with idempotency deduplication & daysOfWeekMask
+  if (controller.evaluateLocalSchedule(
+          dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), toIsoDayOfWeek(dt)) > 0) {
     syncHardwareIndicators();
   }
 
@@ -214,29 +239,32 @@ void loop() {
 
   if (reedA1Open && !prevReedA1Open) {
     controller.onCompartmentOpened("A1", lastValidGrams);
+    syncHardwareIndicators();
   } else if (!reedA1Open && prevReedA1Open) {
-    awaitingStabilization = true;
-    std::strncpy(lastClosedSlot, "A1", sizeof(lastClosedSlot) - 1);
-    controller.stabilizer().resetWindow();
+    controller.beginStabilization("A1", nowMs);
   }
 
   if (reedA2Open && !prevReedA2Open) {
     controller.onCompartmentOpened("A2", lastValidGrams);
+    syncHardwareIndicators();
   } else if (!reedA2Open && prevReedA2Open) {
-    awaitingStabilization = true;
-    std::strncpy(lastClosedSlot, "A2", sizeof(lastClosedSlot) - 1);
-    controller.stabilizer().resetWindow();
+    controller.beginStabilization("A2", nowMs);
   }
 
   prevReedA1Open = reedA1Open;
   prevReedA2Open = reedA2Open;
 
-  // 5. Stabilize HX711 weight reading ONLY when scale.is_ready() is true (never feed synthetic 0.0)
-  if (awaitingStabilization && scaleReady) {
-    const auto stab = controller.stabilizer().pushSample(lastValidGrams);
-    if (stab.stabilized) {
-      controller.onCompartmentClosedWithStabilizedMass(lastClosedSlot, stab, isoNow);
-      awaitingStabilization = false;
+  // 5. Per-slot HX711 stabilization (only when scaleReady == true) + timeout fallback
+  for (const char* slotCode : {"A1", "A2"}) {
+    const auto* slot = controller.findSlot(slotCode);
+    if (slot && slot->awaitingStabilization) {
+      if (scaleReady) {
+        const auto stab = controller.stabilizer().pushSample(lastValidGrams);
+        if (stab.stabilized) {
+          controller.onCompartmentClosedWithStabilizedMass(slotCode, stab, isoNow);
+        }
+      }
+      controller.checkStabilizationTimeout(slotCode, nowMs, isoNow);
     }
   }
 

@@ -1,5 +1,5 @@
-import { PrismaClient } from "@prisma/client";
-import { DOMAIN_LIMITS, HTTP_STATUS } from "../config/constants";
+import { Prisma, PrismaClient } from "@prisma/client";
+import { DOMAIN_LIMITS, HTTP_STATUS, PRISMA_ERROR_CODES } from "../config/constants";
 import { AppError } from "../middleware/errorHandler";
 
 export interface AdherenceMetrics {
@@ -11,7 +11,7 @@ export interface AdherenceMetrics {
   adherencePercent: number;
   averageDelayMinutes: number;
   stdDevDelayMinutes: number;
-  adherenceLevel: "HIGH" | "MODERATE" | "LOW";
+  adherenceLevel: "HIGH" | "MODERATE" | "LOW" | "NO_DATA";
 }
 
 /**
@@ -27,41 +27,79 @@ export class AdherenceService {
   }
 
   /**
-   * Idempotently schedules an intake event (prevents duplicate reminders for the same slot/time).
+   * Idempotently schedules an intake event, deriving authoritative patientId,
+   * compartmentId, and slotCode from the persisted MedicationSchedule record.
+   * Handles concurrent duplicate inserts (Prisma P2002) by returning deduplicated=true.
    */
   async scheduleIdempotentEvent(input: {
     scheduleId: string;
-    compartmentId: string;
-    patientId: string;
-    slotCode: string;
     scheduledForUtc: Date;
+    compartmentId?: string;
+    patientId?: string;
+    slotCode?: string;
   }) {
+    const schedule = await this.db.medicationSchedule.findUnique({
+      where: { id: input.scheduleId },
+      include: { compartment: true },
+    });
+    if (!schedule) {
+      throw new AppError(HTTP_STATUS.NOT_FOUND, "Medication schedule not found");
+    }
+
+    const authoritativePatientId = schedule.patientId;
+    const authoritativeCompartmentId = schedule.compartmentId;
+    const authoritativeSlotCode = schedule.compartment.slotCode;
+
+    if (input.patientId && input.patientId !== authoritativePatientId) {
+      throw new AppError(HTTP_STATUS.BAD_REQUEST, "patientId does not match the referenced schedule");
+    }
+    if (input.compartmentId && input.compartmentId !== authoritativeCompartmentId) {
+      throw new AppError(HTTP_STATUS.BAD_REQUEST, "compartmentId does not match the referenced schedule");
+    }
+
     const idempotencyKey = this.buildIdempotencyKey(
-      input.scheduleId,
+      schedule.id,
       input.scheduledForUtc,
-      input.slotCode
+      authoritativeSlotCode
     );
+
     const existing = await this.db.intakeEvent.findUnique({ where: { idempotencyKey } });
     if (existing) {
       return { event: existing, deduplicated: true };
     }
-    const created = await this.db.intakeEvent.create({
-      data: {
-        scheduleId: input.scheduleId,
-        compartmentId: input.compartmentId,
-        patientId: input.patientId,
-        scheduledForUtc: input.scheduledForUtc,
-        idempotencyKey,
-        status: "SCHEDULED",
-        confirmationSource: "NONE",
-      },
-    });
-    return { event: created, deduplicated: false };
+
+    try {
+      const created = await this.db.intakeEvent.create({
+        data: {
+          scheduleId: schedule.id,
+          compartmentId: authoritativeCompartmentId,
+          patientId: authoritativePatientId,
+          scheduledForUtc: input.scheduledForUtc,
+          idempotencyKey,
+          status: "SCHEDULED",
+          confirmationSource: "NONE",
+        },
+      });
+      return { event: created, deduplicated: false };
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === PRISMA_ERROR_CODES.UNIQUE_CONSTRAINT_VIOLATION
+      ) {
+        const raced = await this.db.intakeEvent.findUnique({ where: { idempotencyKey } });
+        if (raced) {
+          return { event: raced, deduplicated: true };
+        }
+      }
+      throw err;
+    }
   }
 
   /**
    * Records hardware telemetry (reed switch open + stabilized HX711 mass delta)
    * separately from explicit user confirmation.
+   * Only negative mass delta (<= -threshold) indicates tablet removal;
+   * refills (positive delta) never trigger UNCONFIRMED, and finalized events cannot be overwritten.
    */
   async recordDeviceTelemetry(
     eventId: string,
@@ -71,18 +109,20 @@ export class AdherenceService {
     if (!current) {
       throw new AppError(HTTP_STATUS.NOT_FOUND, "Intake event not found");
     }
+    if (current.status === "CONFIRMED" || current.status === "MISSED") {
+      throw new AppError(
+        HTTP_STATUS.CONFLICT,
+        `Cannot apply telemetry to finalized intake event (${current.status})`
+      );
+    }
 
     const massRemoved =
       typeof input.massDeltaGrams === "number" &&
-      Math.abs(input.massDeltaGrams) >= DOMAIN_LIMITS.MASS_DETECTION_THRESHOLD_GRAMS;
+      input.massDeltaGrams <= -DOMAIN_LIMITS.MASS_DETECTION_THRESHOLD_GRAMS;
 
-    // Hardware action alone never sets CONFIRMED; it marks DEVICE_OPENED or UNCONFIRMED (mass removed without manual confirm)
+    // Never downgrade UNCONFIRMED back to DEVICE_OPENED on subsequent telemetry without mass delta
     const nextStatus =
-      current.status === "CONFIRMED"
-        ? "CONFIRMED"
-        : massRemoved
-          ? "UNCONFIRMED"
-          : "DEVICE_OPENED";
+      current.status === "UNCONFIRMED" || massRemoved ? "UNCONFIRMED" : "DEVICE_OPENED";
 
     return this.db.intakeEvent.update({
       where: { id: eventId },
@@ -96,20 +136,37 @@ export class AdherenceService {
 
   /**
    * Records explicit user confirmation (button, mobile app, or web) separately from hardware opening.
+   * Defaults to server UTC time and rejects excessive client clock drift (> +-5 min) or re-confirmation.
    */
   async confirmManualIntake(
     eventId: string,
-    input: { confirmedAt: Date; source: "BUTTON" | "APP" | "WEB" }
+    input: { confirmedAt?: Date; source: "BUTTON" | "APP" | "WEB"; now?: Date }
   ) {
     const current = await this.db.intakeEvent.findUnique({ where: { id: eventId } });
     if (!current) {
       throw new AppError(HTTP_STATUS.NOT_FOUND, "Intake event not found");
     }
+    if (current.status === "CONFIRMED") {
+      throw new AppError(HTTP_STATUS.CONFLICT, "Intake event is already confirmed");
+    }
+
+    const serverNow = input.now ?? new Date();
+    const effectiveConfirmedAt = input.confirmedAt ?? serverNow;
+    const driftMinutes =
+      Math.abs(effectiveConfirmedAt.getTime() - serverNow.getTime()) /
+      DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE;
+
+    if (driftMinutes > DOMAIN_LIMITS.MAX_CONFIRMATION_DRIFT_MINUTES) {
+      throw new AppError(
+        HTTP_STATUS.BAD_REQUEST,
+        `confirmedAt diverges from server UTC time by more than ${DOMAIN_LIMITS.MAX_CONFIRMATION_DRIFT_MINUTES} minutes`
+      );
+    }
 
     return this.db.intakeEvent.update({
       where: { id: eventId },
       data: {
-        manualConfirmedAt: input.confirmedAt,
+        manualConfirmedAt: effectiveConfirmedAt,
         confirmationSource: input.source,
         status: "CONFIRMED",
       },
@@ -117,11 +174,25 @@ export class AdherenceService {
   }
 
   /**
-   * Computes adherence percentage, missed/unconfirmed aggregates, mean delay, and standard deviation.
+   * Computes adherence percentage, overdue MISSED events, unconfirmed aggregates,
+   * mean delay, and standard deviation over an optional [from, to] time range.
+   * Excludes future scheduled events (> now) from the denominator.
    */
-  async computePatientAdherence(patientId: string): Promise<AdherenceMetrics> {
+  async computePatientAdherence(
+    patientId: string,
+    options?: { from?: Date; to?: Date; now?: Date }
+  ): Promise<AdherenceMetrics> {
+    const now = options?.now ?? new Date();
+    const upperBound = options?.to && options.to < now ? options.to : now;
+
     const events = await this.db.intakeEvent.findMany({
-      where: { patientId },
+      where: {
+        patientId,
+        scheduledForUtc: {
+          ...(options?.from ? { gte: options.from } : {}),
+          lte: upperBound,
+        },
+      },
       include: { schedule: true },
     });
 
@@ -135,7 +206,7 @@ export class AdherenceService {
         adherencePercent: 0,
         averageDelayMinutes: 0,
         stdDevDelayMinutes: 0,
-        adherenceLevel: "LOW",
+        adherenceLevel: "NO_DATA",
       };
     }
 
@@ -146,27 +217,34 @@ export class AdherenceService {
     const delays: number[] = [];
 
     for (const evt of events) {
+      const grace = evt.schedule.gracePeriodMinutes ?? DOMAIN_LIMITS.DEFAULT_GRACE_PERIOD_MINUTES;
+
       if (evt.status === "CONFIRMED" && evt.manualConfirmedAt) {
-        const delayMin = Math.max(
-          0,
+        const signedDeltaMin =
           (evt.manualConfirmedAt.getTime() - evt.scheduledForUtc.getTime()) /
-            DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE
-        );
-        delays.push(delayMin);
-        const grace = evt.schedule.gracePeriodMinutes ?? DOMAIN_LIMITS.DEFAULT_GRACE_PERIOD_MINUTES;
-        if (delayMin <= grace) {
+          DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE;
+        const absDelayForStats = Math.max(0, signedDeltaMin);
+        delays.push(absDelayForStats);
+
+        // Enforce both lower bound (-EARLY_CONFIRMATION_WINDOW_MINUTES) and upper bound (+grace)
+        if (
+          signedDeltaMin >= -DOMAIN_LIMITS.EARLY_CONFIRMATION_WINDOW_MINUTES &&
+          signedDeltaMin <= grace
+        ) {
           confirmedOnTimeCount++;
         } else {
           confirmedDelayedCount++;
         }
-      } else if (
-        evt.status === "UNCONFIRMED" ||
-        evt.status === "DEVICE_OPENED" ||
-        evt.status === "MASS_REMOVED"
-      ) {
+      } else if (evt.status === "UNCONFIRMED" || evt.status === "DEVICE_OPENED") {
         unconfirmedDeviceCount++;
       } else if (evt.status === "MISSED") {
         missedCount++;
+      } else if (evt.status === "SCHEDULED") {
+        const deadlineMs =
+          evt.scheduledForUtc.getTime() + grace * DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE;
+        if (now.getTime() > deadlineMs) {
+          missedCount++;
+        }
       }
     }
 

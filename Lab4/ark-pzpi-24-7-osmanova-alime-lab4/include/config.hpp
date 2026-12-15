@@ -15,7 +15,7 @@ constexpr int BUZZER = 33;
 constexpr int CONFIRM_BUTTON = 32; // Active-low INPUT_PULLUP (falling edge HIGH -> LOW)
 constexpr int HX711_DT = 18;
 constexpr int HX711_SCK = 19;
-constexpr int I2C_SDA = 21;        // External RTC (DS3231 / DS1307 compatible 0x68)
+constexpr int I2C_SDA = 21;        // External RTC (DS3231 hardware / DS1307 Wokwi 0x68)
 constexpr int I2C_SCL = 22;
 } // namespace pins
 
@@ -26,7 +26,7 @@ constexpr std::size_t MAX_SCHEDULES = 16;
 constexpr std::size_t MAX_FIRED_KEYS = 32;
 constexpr std::size_t MAX_OFFLINE_EVENTS = 64;
 constexpr std::size_t MAX_BLE_COMMANDS = 16;
-constexpr std::size_t MAX_TEXT_LEN = 64;
+constexpr std::size_t MAX_TEXT_LEN = 96;
 
 constexpr std::size_t STABILIZATION_SAMPLE_COUNT = 5;
 constexpr double STABILIZATION_MAX_SPREAD_GRAMS = 0.05;
@@ -34,6 +34,7 @@ constexpr double MASS_DETECTION_THRESHOLD_GRAMS = 0.10;
 constexpr double LED_SERIES_RESISTOR_OHMS = 220.0;
 
 constexpr std::uint32_t BUTTON_DEBOUNCE_MS = 50;
+constexpr std::uint32_t STABILIZATION_TIMEOUT_MS = 10000;
 constexpr std::uint32_t WIFI_RECONNECT_INTERVAL_MS = 5000;
 constexpr std::uint32_t IDLE_RESEND_INTERVAL_MS = 3000;
 constexpr std::uint32_t BUZZER_PULSE_MS = 250;
@@ -43,6 +44,7 @@ constexpr std::uint16_t DEFAULT_GRACE_PERIOD_MIN = 15;
 // Network and security defaults
 namespace net {
 constexpr const char* DEFAULT_API_BASE_URL = "https://api.doseguard.local/api/v1";
+constexpr const char* NTP_SERVER = "pool.ntp.org";
 constexpr bool ALLOW_INSECURE_TESTBED_TLS = false;
 constexpr std::uint16_t HTTP_TIMEOUT_MS = 5000;
 } // namespace net

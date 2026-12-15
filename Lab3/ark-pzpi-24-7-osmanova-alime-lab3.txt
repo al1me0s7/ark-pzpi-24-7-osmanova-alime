@@ -20,9 +20,9 @@
 1 ОПИС ІНЖЕНЕРНИХ РІШЕНЬ
 
 1.1 Бізнес-логіка та математичні методи обробки даних
-Ядро бізнес-логіки реалізовано у сервісах AdherenceService (Додаток А, підрозділ А.1) та LlmSummaryService (Додаток А, підрозділ А.2). Для запобігання дублюванню нагадувань метод scheduleIdempotentEvent формує детермінований ключ ідемпотентності (scheduleId:slotCode:YYYY-MM-DDTHH:MM) і при повторному надходженні повертає існуючий запис із прапорцем deduplicated = true.
-Фіксація подій суворо відокремлює апаратні сигнали від дії користувача: метод recordDeviceTelemetry записує час відкривання комірки (deviceOpenedAt) та стабілізовану дельту маси (massDeltaGrams), переводячи статус у DEVICE_OPENED або UNCONFIRMED (якщо зафіксовано зміну маси не менше 0,1 г без ручного підтвердження). Лише явний виклик confirmManualIntake (із джерелом BUTTON, APP або WEB) переводить подію у статус CONFIRMED.
-Математична обробка журналу в методі computePatientAdherence обчислює: відсоток своєчасного дотримання розкладу adherencePercent = (confirmedOnTimeCount / totalEvents) * 100%, кількість запізнілих, пропущених (missedCount) і непідтверджених апаратних подій (unconfirmedDeviceCount), середню затримку прийому (averageDelayMinutes), середньоквадратичне відхилення затримки (stdDevDelayMinutes) та інтегральний рівень дотримання (HIGH >= 80%, MODERATE >= 50%, LOW < 50%). Сервіс LlmSummaryService формує локалізоване пояснення розкладу й підсумок журналу за валідованим довідковим шаблоном із фільтром безпеки, який блокує запити на вибір препаратів або зміну дозувань (HTTP 400).
+Ядро бізнес-логіки реалізовано у сервісах AdherenceService (Додаток А, підрозділ А.1) та LlmSummaryService (Додаток А, підрозділ А.2). Для запобігання дублюванню нагадувань метод scheduleIdempotentEvent отримує авторитетні patientId, compartmentId і slotCode із запису розкладу в БД, формує детермінований ключ ідемпотентності (scheduleId:slotCode:YYYY-MM-DDTHH:MM) і при повторному запиті або гонці паралельних запитів (Prisma P2002) повертає існуючий запис із прапорцем deduplicated = true (HTTP 200).
+Фіксація подій суворо відокремлює апаратні сигнали від дії користувача: метод recordDeviceTelemetry записує час відкривання комірки (deviceOpenedAt) та стабілізовану дельту маси (massDeltaGrams). Вилученням препарату вважається лише від'ємна дельта маси (massDeltaGrams <= -0,1 г), щоб поповнення комірки (додатна дельта) не призводило до хибного статусу UNCONFIRMED; повторна телеметрія не знижує статус UNCONFIRMED до DEVICE_OPENED, а фінальні статуси CONFIRMED та MISSED захищено від перезапису (HTTP 409). Метод confirmManualIntake перевіряє розбіжність клієнтського confirmedAt із серверним часом (не більше +/-5 хв), забороняє повторний перезапис (HTTP 409) і переводить подію у статус CONFIRMED.
+Математична обробка журналу в методі computePatientAdherence підтримує опціональний діапазон (from, to), виключає майбутні події (scheduledForUtc > now) зі знаменника, автоматично зараховує прострочені незавершені події SCHEDULED у пропущені (missedCount), контролює нижню та верхню межі вікна вчасного прийому, обчислює adherencePercent, averageDelayMinutes, stdDevDelayMinutes та рівень дотримання (HIGH >= 80%, MODERATE >= 50%, LOW < 50%, NO_DATA при відсутності подій). Сервіс LlmSummaryService підтримує підключення OpenAI-сумісного API з тайм-аутом і детермінованим резервним шаблоном (deterministic-reference-fallback), а також розширений фільтр заборонених медичних запитів (UK/EN/RU, HTTP 400).
 
 1.2 UML-діаграма діяльності та UML-діаграма взаємодії серверної частини
 Повний життєвий цикл обробки подій прийому ліків на серверній частині (автентифікація JWT та RBAC із поверненням 401/403, валідація DTO через Zod із поверненням 400, а також три окремі гілки операцій: ідемпотентне планування POST /schedule, апаратна телеметрія PATCH /telemetry з перевіркою порога маси 0,1 г та явне ручне підтвердження PATCH /confirm із записом в аудит) відображено на UML-діаграмі діяльності (рисунок 1.1). Наскрізну послідовність чотирьох окремих HTTP-взаємодій між :ESP32 / Client, :Lab3Router, :AdherenceService, :AdminService та :PrismaClient наведено на UML-діаграмі взаємодії (рисунок 1.2).
@@ -30,25 +30,26 @@
 Рисунок 1.2 - Діаграма взаємодії серверної частини системи DoseGuard
 
 1.3 Адміністрування, локалізація, інтернаціоналізація та захист даних
-Автентифікація реалізована через підписані HMAC-SHA256 токени JWT (src/middleware/auth.ts), паролі зберігаються у вигляді хешу scrypt із випадковою сіллю та перевіряються через crypto.timingSafeEqual. Рольовий контроль доступу (requireRoles) обмежує маршрути /admin/* виключно роллю ADMIN (для інших ролей повертається 403 Forbidden), а доступ довіреної особи до даних пацієнта перевіряється за активним записом CaregiverLink.
-Модуль I18nService (Додаток А, підрозділ А.4) забезпечує українську та англійську локалізації (UK/EN), форматування дат і часу у UTC та IANA-поясах, конвертацію метричної та імперської/US систем мір (г/мл та oz/fl oz), локалізоване сортування (Intl.Collator) і метадані напряму тексту. Сервіс AdminService (Додаток А, підрозділ А.3) реалізує GDPR-експорт та анонімізацію (право на забуття), створення резервних копій БД із контрольною сумою SHA-256 та верифікацією цілісності, експорт журналу в CSV/JSON, імпорт розкладів у JSON, реєстрацію й відкликання TLS-сертифікатів та перегляд журналу аудиту. Перелік реалізованих маршрутів наведено в таблиці 1.1.
+Автентифікація реалізована через підписані HMAC-SHA256 токени JWT (src/middleware/auth.ts), паролі зберігаються у вигляді хешу scrypt із випадковою сіллю та перевіряються через crypto.timingSafeEqual. Публічний маршрут /auth/register дозволяє реєстрацію лише ролей PATIENT або CAREGIVER (спроба передати ADMIN відхиляється з HTTP 400), а маршрут /auth/login захищено обмежувачем частоти запитів (HTTP 429) і захисними HTTP-заголовками (securityHeaders). Рольовий контроль доступу (requireRoles) обмежує маршрути /admin/* виключно роллю ADMIN (403 Forbidden для інших), а на всіх маршрутах подій, аналітики та LLM діє IDOR-перевірка належності ресурсу користувачеві або наявності активного CaregiverLink (revokedAt == null).
+Модуль I18nService (Додаток А, підрозділ А.4) забезпечує українську та англійську локалізації (UK/EN), форматування дат і часу у UTC та IANA-поясах, роздільну конвертацію METRIC (г/мл), IMPERIAL (oz / imp fl oz = 28,4131 мл) і US (oz / us fl oz = 29,5735 мл) систем мір, локалізоване сортування (Intl.Collator) і метадані напряму тексту. Сервіс AdminService (Додаток А, підрозділ А.3) реалізує керування користувачами (GET/PATCH /admin/users), повну транзакційну GDPR-анонімізацію (з відкликанням CaregiverLink і очищенням медичних даних), резервне копіювання та відновлення БД з перевіркою HMAC-SHA256 (включно з caregiverLinks, auditLogs і certificates), безпечний CSV-експорт із захистом від ін'єкції формул, транзакційний імпорт розкладів JSON, контроль TLS-сертифікатів (включно з /admin/certificates/expiring) та журнал аудиту. Перелік реалізованих маршрутів наведено в таблиці 1.1.
 Таблиця 1.1 - Ендпоінти бізнес-логіки та адміністрування серверної частини
 Метод | Маршрут (/api/v1) | Доступ (RBAC) | Призначення
-POST | /auth/register, /auth/login | Публічний | Реєстрація та вхід із видачею JWT
-POST | /intake-events/schedule | Авторизований | Ідемпотентне створення події (0% дублів)
-PATCH | /intake-events/:id/telemetry | Авторизований | Фіксація відкривання геркона та дельти маси
-PATCH | /intake-events/:id/confirm | Авторизований | Явне ручне підтвердження прийому користувачем
-GET | /patients/:id/adherence | Пацієнт / Опікун / ADMIN | Математичні агрегати дотримання та затримок
-POST | /patients/:id/llm-summary | Пацієнт / Опікун / ADMIN | Безпечне пояснення розкладу та підсумок журналу
-GET | /i18n/preview | Публічний | Локалізація UK/EN, часові пояси, одиниці, сортування
-GET / DELETE | /gdpr/export, /gdpr/forget | Авторизований | GDPR експорт даних та анонімізація акаунта
-POST | /admin/backup | Лише ADMIN (403) | Резервна копія БД із контрольною сумою SHA-256
-GET / POST | /admin/export, /admin/import | Лише ADMIN (403) | Експорт CSV/JSON та імпорт розкладів JSON
-POST / PATCH / GET | /admin/certificates | Лише ADMIN (403) | Реєстрація, перелік та відкликання TLS-сертифікатів
+POST | /auth/register, /auth/login | Публічний (rate-limit) | Реєстрація PATIENT/CAREGIVER та вхід із JWT
+POST | /intake-events/schedule | Власник / Опікун / ADMIN | Ідемпотентне створення події з IDOR-перевіркою
+PATCH | /intake-events/:id/telemetry | Власник / Опікун / ADMIN | Фіксація геркона, від'ємної дельти маси та аудит
+PATCH | /intake-events/:id/confirm | Власник / Опікун / ADMIN | Ручне підтвердження (перевірка +/-5 хв, 409 на дубль)
+GET | /patients/:id/adherence | Пацієнт / Опікун / ADMIN | Агрегати прихильності, MISSED, діапазон from/to
+POST | /patients/:id/llm-summary | Пацієнт / Опікун / ADMIN | Безпечне пояснення розкладу й підсумок журналу
+GET | /i18n/preview | Публічний | Локалізація UK/EN, часові пояси, METRIC/IMPERIAL/US
+GET / DELETE | /gdpr/export, /gdpr/forget | Авторизований | GDPR-експорт і транзакційна анонімізація даних
+GET / PATCH | /admin/users, /admin/users/:id | Лише ADMIN (403) | Перелік користувачів, зміна ролі та блокування
+POST | /admin/backup, /admin/restore | Лише ADMIN (403) | Резервна копія та відновлення БД із HMAC-SHA256
+GET / POST | /admin/export, /admin/import | Лише ADMIN (403) | Безпечний CSV/JSON-експорт і транзакційний імпорт
+POST / PATCH / GET | /admin/certificates(/expiring) | Лише ADMIN (403) | Реєстрація, моніторинг строків і відкликання TLS
 GET | /admin/audit-logs | Лише ADMIN (403) | Перегляд журналу аудиту системних змін
 
 1.4 Автоматизоване тестування
-Коректність усіх модулів перевірено інтеграційним набором tests/lab3.test.ts (Vitest + Supertest + Prisma ORM). Усі 6 комплексних тестових сценаріїв пройдено успішно (tsc --noEmit: 0 помилок): підтверджено видачу JWT і блокування 401/403 (RBAC), ідемпотентність подій, відокремлення апаратної телеметрії від ручного підтвердження, обчислення математичних агрегатів дотримання, роботу LLM-фільтра безпеки, перемикання UK/EN та одиниць мір, GDPR-експорт і анонімізацію, перевірку цілісності SHA-256 бекапу (включно з виявленням підміни), експорт CSV/JSON, імпорт розкладів, відкликання TLS-сертифіката та запис подій у журнал аудиту.
+Коректність усіх модулів перевірено інтеграційним набором tests/lab3.test.ts (Vitest + Supertest + Prisma ORM у контейнері Docker проти PostgreSQL 16). Усі 6 комплексних тестових сценаріїв пройдено успішно (tsc --noEmit: 0 помилок, Test Files: 1 passed, Tests: 6 passed): підтверджено блокування самореєстрації ADMIN (400), видачу JWT, RBAC/IDOR (401/403), ідемпотентність подій, направленість дельти маси (<= -0,1 г), перевірку дрейфу часу підтвердження (+/-5 хв) і захист від перезапису (409), автоматичний підрахунок прострочених MISSED та виключення майбутніх подій, багатомовний LLM-фільтр (UK/EN/RU), роздільні системи METRIC/IMPERIAL/US, транзакційну GDPR-анонімізацію, HMAC-SHA256 бекап і відновлення (з відхиленням підміненого пакета), захищене екранування CSV, моніторинг строків TLS та запис подій у журнал аудиту.
 
 ВИСНОВКИ
 У межах лабораторної роботи №3 розроблено та перевірено бізнес-логіку й засоби адміністрування серверної частини програмної системи DoseGuard. Реалізовано ідемпотентний механізм формування подій прийому ліків, роздільний облік апаратної телеметрії та ручного підтвердження, математичні методи оцінювання дотримання режиму (відсоток, середня затримка, стандартне відхилення), захищений LLM-модуль пояснення розкладу, JWT/RBAC, локалізацію та інтернаціоналізацію (UK/EN), GDPR, резервне копіювання SHA-256, експорт/імпорт CSV/JSON, управління TLS-сертифікатами й аудит. Побудовано UML-діаграми діяльності та взаємодії; усі автоматизовані тести пройдено без помилок.
@@ -66,8 +67,8 @@ GET | /admin/audit-logs | Лише ADMIN (403) | Перегляд журналу
 А.1 Сервіс математичної обробки та бізнес-логіки (AdherenceService)
 GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/src/services/adherenceService.ts
 
-  1  import { PrismaClient } from "@prisma/client";
-  2  import { DOMAIN_LIMITS, HTTP_STATUS } from "../config/constants";
+  1  import { Prisma, PrismaClient } from "@prisma/client";
+  2  import { DOMAIN_LIMITS, HTTP_STATUS, PRISMA_ERROR_CODES } from "../config/constants";
   3  import { AppError } from "../middleware/errorHandler";
   4  
   5  export interface AdherenceMetrics {
@@ -79,7 +80,7 @@ GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanov
  11    adherencePercent: number;
  12    averageDelayMinutes: number;
  13    stdDevDelayMinutes: number;
- 14    adherenceLevel: "HIGH" | "MODERATE" | "LOW";
+ 14    adherenceLevel: "HIGH" | "MODERATE" | "LOW" | "NO_DATA";
  15  }
  16  
  17  /**
@@ -95,485 +96,849 @@ GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanov
  27    }
  28  
  29    /**
- 30     * Idempotently schedules an intake event (prevents duplicate reminders for the same slot/time).
- 31     */
- 32    async scheduleIdempotentEvent(input: {
- 33      scheduleId: string;
- 34      compartmentId: string;
- 35      patientId: string;
- 36      slotCode: string;
- 37      scheduledForUtc: Date;
- 38    }) {
- 39      const idempotencyKey = this.buildIdempotencyKey(
- 40        input.scheduleId,
- 41        input.scheduledForUtc,
- 42        input.slotCode
- 43      );
- 44      const existing = await this.db.intakeEvent.findUnique({ where: { idempotencyKey } });
- 45      if (existing) {
- 46        return { event: existing, deduplicated: true };
+ 30     * Idempotently schedules an intake event, deriving authoritative patientId,
+ 31     * compartmentId, and slotCode from the persisted MedicationSchedule record.
+ 32     * Handles concurrent duplicate inserts (Prisma P2002) by returning deduplicated=true.
+ 33     */
+ 34    async scheduleIdempotentEvent(input: {
+ 35      scheduleId: string;
+ 36      scheduledForUtc: Date;
+ 37      compartmentId?: string;
+ 38      patientId?: string;
+ 39      slotCode?: string;
+ 40    }) {
+ 41      const schedule = await this.db.medicationSchedule.findUnique({
+ 42        where: { id: input.scheduleId },
+ 43        include: { compartment: true },
+ 44      });
+ 45      if (!schedule) {
+ 46        throw new AppError(HTTP_STATUS.NOT_FOUND, "Medication schedule not found");
  47      }
- 48      const created = await this.db.intakeEvent.create({
- 49        data: {
- 50          scheduleId: input.scheduleId,
- 51          compartmentId: input.compartmentId,
- 52          patientId: input.patientId,
- 53          scheduledForUtc: input.scheduledForUtc,
- 54          idempotencyKey,
- 55          status: "SCHEDULED",
- 56          confirmationSource: "NONE",
- 57        },
- 58      });
- 59      return { event: created, deduplicated: false };
- 60    }
- 61  
- 62    /**
- 63     * Records hardware telemetry (reed switch open + stabilized HX711 mass delta)
- 64     * separately from explicit user confirmation.
- 65     */
- 66    async recordDeviceTelemetry(
- 67      eventId: string,
- 68      input: { deviceOpenedAt: Date; massDeltaGrams?: number }
- 69    ) {
- 70      const current = await this.db.intakeEvent.findUnique({ where: { id: eventId } });
- 71      if (!current) {
- 72        throw new AppError(HTTP_STATUS.NOT_FOUND, "Intake event not found");
- 73      }
- 74  
- 75      const massRemoved =
- 76        typeof input.massDeltaGrams === "number" &&
- 77        Math.abs(input.massDeltaGrams) >= DOMAIN_LIMITS.MASS_DETECTION_THRESHOLD_GRAMS;
- 78  
- 79      // Hardware action alone never sets CONFIRMED; it marks DEVICE_OPENED or UNCONFIRMED (mass removed without manual confirm)
- 80      const nextStatus =
- 81        current.status === "CONFIRMED"
- 82          ? "CONFIRMED"
- 83          : massRemoved
- 84            ? "UNCONFIRMED"
- 85            : "DEVICE_OPENED";
- 86  
- 87      return this.db.intakeEvent.update({
- 88        where: { id: eventId },
- 89        data: {
- 90          deviceOpenedAt: input.deviceOpenedAt,
- 91          massDeltaGrams: input.massDeltaGrams ?? current.massDeltaGrams,
- 92          status: nextStatus,
- 93        },
- 94      });
- 95    }
- 96  
- 97    /**
- 98     * Records explicit user confirmation (button, mobile app, or web) separately from hardware opening.
- 99     */
-100    async confirmManualIntake(
-101      eventId: string,
-102      input: { confirmedAt: Date; source: "BUTTON" | "APP" | "WEB" }
-103    ) {
-104      const current = await this.db.intakeEvent.findUnique({ where: { id: eventId } });
-105      if (!current) {
-106        throw new AppError(HTTP_STATUS.NOT_FOUND, "Intake event not found");
-107      }
-108  
-109      return this.db.intakeEvent.update({
-110        where: { id: eventId },
-111        data: {
-112          manualConfirmedAt: input.confirmedAt,
-113          confirmationSource: input.source,
-114          status: "CONFIRMED",
-115        },
-116      });
-117    }
+ 48  
+ 49      const authoritativePatientId = schedule.patientId;
+ 50      const authoritativeCompartmentId = schedule.compartmentId;
+ 51      const authoritativeSlotCode = schedule.compartment.slotCode;
+ 52  
+ 53      if (input.patientId && input.patientId !== authoritativePatientId) {
+ 54        throw new AppError(HTTP_STATUS.BAD_REQUEST, "patientId does not match the referenced schedule");
+ 55      }
+ 56      if (input.compartmentId && input.compartmentId !== authoritativeCompartmentId) {
+ 57        throw new AppError(HTTP_STATUS.BAD_REQUEST, "compartmentId does not match the referenced schedule");
+ 58      }
+ 59  
+ 60      const idempotencyKey = this.buildIdempotencyKey(
+ 61        schedule.id,
+ 62        input.scheduledForUtc,
+ 63        authoritativeSlotCode
+ 64      );
+ 65  
+ 66      const existing = await this.db.intakeEvent.findUnique({ where: { idempotencyKey } });
+ 67      if (existing) {
+ 68        return { event: existing, deduplicated: true };
+ 69      }
+ 70  
+ 71      try {
+ 72        const created = await this.db.intakeEvent.create({
+ 73          data: {
+ 74            scheduleId: schedule.id,
+ 75            compartmentId: authoritativeCompartmentId,
+ 76            patientId: authoritativePatientId,
+ 77            scheduledForUtc: input.scheduledForUtc,
+ 78            idempotencyKey,
+ 79            status: "SCHEDULED",
+ 80            confirmationSource: "NONE",
+ 81          },
+ 82        });
+ 83        return { event: created, deduplicated: false };
+ 84      } catch (err) {
+ 85        if (
+ 86          err instanceof Prisma.PrismaClientKnownRequestError &&
+ 87          err.code === PRISMA_ERROR_CODES.UNIQUE_CONSTRAINT_VIOLATION
+ 88        ) {
+ 89          const raced = await this.db.intakeEvent.findUnique({ where: { idempotencyKey } });
+ 90          if (raced) {
+ 91            return { event: raced, deduplicated: true };
+ 92          }
+ 93        }
+ 94        throw err;
+ 95      }
+ 96    }
+ 97  
+ 98    /**
+ 99     * Records hardware telemetry (reed switch open + stabilized HX711 mass delta)
+100     * separately from explicit user confirmation.
+101     * Only negative mass delta (<= -threshold) indicates tablet removal;
+102     * refills (positive delta) never trigger UNCONFIRMED, and finalized events cannot be overwritten.
+103     */
+104    async recordDeviceTelemetry(
+105      eventId: string,
+106      input: { deviceOpenedAt: Date; massDeltaGrams?: number }
+107    ) {
+108      const current = await this.db.intakeEvent.findUnique({ where: { id: eventId } });
+109      if (!current) {
+110        throw new AppError(HTTP_STATUS.NOT_FOUND, "Intake event not found");
+111      }
+112      if (current.status === "CONFIRMED" || current.status === "MISSED") {
+113        throw new AppError(
+114          HTTP_STATUS.CONFLICT,
+115          `Cannot apply telemetry to finalized intake event (${current.status})`
+116        );
+117      }
 118  
-119    /**
-120     * Computes adherence percentage, missed/unconfirmed aggregates, mean delay, and standard deviation.
-121     */
-122    async computePatientAdherence(patientId: string): Promise<AdherenceMetrics> {
-123      const events = await this.db.intakeEvent.findMany({
-124        where: { patientId },
-125        include: { schedule: true },
-126      });
-127  
-128      if (events.length === 0) {
-129        return {
-130          totalEvents: 0,
-131          confirmedOnTimeCount: 0,
-132          confirmedDelayedCount: 0,
-133          unconfirmedDeviceCount: 0,
-134          missedCount: 0,
-135          adherencePercent: 0,
-136          averageDelayMinutes: 0,
-137          stdDevDelayMinutes: 0,
-138          adherenceLevel: "LOW",
-139        };
-140      }
-141  
-142      let confirmedOnTimeCount = 0;
-143      let confirmedDelayedCount = 0;
-144      let unconfirmedDeviceCount = 0;
-145      let missedCount = 0;
-146      const delays: number[] = [];
-147  
-148      for (const evt of events) {
-149        if (evt.status === "CONFIRMED" && evt.manualConfirmedAt) {
-150          const delayMin = Math.max(
-151            0,
-152            (evt.manualConfirmedAt.getTime() - evt.scheduledForUtc.getTime()) /
-153              DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE
-154          );
-155          delays.push(delayMin);
-156          const grace = evt.schedule.gracePeriodMinutes ?? DOMAIN_LIMITS.DEFAULT_GRACE_PERIOD_MINUTES;
-157          if (delayMin <= grace) {
-158            confirmedOnTimeCount++;
-159          } else {
-160            confirmedDelayedCount++;
-161          }
-162        } else if (
-163          evt.status === "UNCONFIRMED" ||
-164          evt.status === "DEVICE_OPENED" ||
-165          evt.status === "MASS_REMOVED"
-166        ) {
-167          unconfirmedDeviceCount++;
-168        } else if (evt.status === "MISSED") {
-169          missedCount++;
-170        }
-171      }
-172  
-173      const adherencePercent = Number(
-174        ((confirmedOnTimeCount * DOMAIN_LIMITS.PERCENT_MULTIPLIER) / events.length).toFixed(1)
-175      );
-176      const averageDelayMinutes =
-177        delays.length > 0
-178          ? Number((delays.reduce((acc, v) => acc + v, 0) / delays.length).toFixed(2))
-179          : 0;
-180      const variance =
-181        delays.length > 0
-182          ? delays.reduce((acc, v) => acc + Math.pow(v - averageDelayMinutes, 2), 0) / delays.length
-183          : 0;
-184      const stdDevDelayMinutes = Number(Math.sqrt(variance).toFixed(2));
-185  
-186      const adherenceLevel =
-187        adherencePercent >= DOMAIN_LIMITS.HIGH_ADHERENCE_THRESHOLD_PERCENT
-188          ? "HIGH"
-189          : adherencePercent >= DOMAIN_LIMITS.MODERATE_ADHERENCE_THRESHOLD_PERCENT
-190            ? "MODERATE"
-191            : "LOW";
-192  
-193      return {
-194        totalEvents: events.length,
-195        confirmedOnTimeCount,
-196        confirmedDelayedCount,
-197        unconfirmedDeviceCount,
-198        missedCount,
-199        adherencePercent,
-200        averageDelayMinutes,
-201        stdDevDelayMinutes,
-202        adherenceLevel,
-203      };
-204    }
-205  }
+119      const massRemoved =
+120        typeof input.massDeltaGrams === "number" &&
+121        input.massDeltaGrams <= -DOMAIN_LIMITS.MASS_DETECTION_THRESHOLD_GRAMS;
+122  
+123      // Never downgrade UNCONFIRMED back to DEVICE_OPENED on subsequent telemetry without mass delta
+124      const nextStatus =
+125        current.status === "UNCONFIRMED" || massRemoved ? "UNCONFIRMED" : "DEVICE_OPENED";
+126  
+127      return this.db.intakeEvent.update({
+128        where: { id: eventId },
+129        data: {
+130          deviceOpenedAt: input.deviceOpenedAt,
+131          massDeltaGrams: input.massDeltaGrams ?? current.massDeltaGrams,
+132          status: nextStatus,
+133        },
+134      });
+135    }
+136  
+137    /**
+138     * Records explicit user confirmation (button, mobile app, or web) separately from hardware opening.
+139     * Defaults to server UTC time and rejects excessive client clock drift (> +-5 min) or re-confirmation.
+140     */
+141    async confirmManualIntake(
+142      eventId: string,
+143      input: { confirmedAt?: Date; source: "BUTTON" | "APP" | "WEB"; now?: Date }
+144    ) {
+145      const current = await this.db.intakeEvent.findUnique({ where: { id: eventId } });
+146      if (!current) {
+147        throw new AppError(HTTP_STATUS.NOT_FOUND, "Intake event not found");
+148      }
+149      if (current.status === "CONFIRMED") {
+150        throw new AppError(HTTP_STATUS.CONFLICT, "Intake event is already confirmed");
+151      }
+152  
+153      const serverNow = input.now ?? new Date();
+154      const effectiveConfirmedAt = input.confirmedAt ?? serverNow;
+155      const driftMinutes =
+156        Math.abs(effectiveConfirmedAt.getTime() - serverNow.getTime()) /
+157        DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE;
+158  
+159      if (driftMinutes > DOMAIN_LIMITS.MAX_CONFIRMATION_DRIFT_MINUTES) {
+160        throw new AppError(
+161          HTTP_STATUS.BAD_REQUEST,
+162          `confirmedAt diverges from server UTC time by more than ${DOMAIN_LIMITS.MAX_CONFIRMATION_DRIFT_MINUTES} minutes`
+163        );
+164      }
+165  
+166      return this.db.intakeEvent.update({
+167        where: { id: eventId },
+168        data: {
+169          manualConfirmedAt: effectiveConfirmedAt,
+170          confirmationSource: input.source,
+171          status: "CONFIRMED",
+172        },
+173      });
+174    }
+175  
+176    /**
+177     * Computes adherence percentage, overdue MISSED events, unconfirmed aggregates,
+178     * mean delay, and standard deviation over an optional [from, to] time range.
+179     * Excludes future scheduled events (> now) from the denominator.
+180     */
+181    async computePatientAdherence(
+182      patientId: string,
+183      options?: { from?: Date; to?: Date; now?: Date }
+184    ): Promise<AdherenceMetrics> {
+185      const now = options?.now ?? new Date();
+186      const upperBound = options?.to && options.to < now ? options.to : now;
+187  
+188      const events = await this.db.intakeEvent.findMany({
+189        where: {
+190          patientId,
+191          scheduledForUtc: {
+192            ...(options?.from ? { gte: options.from } : {}),
+193            lte: upperBound,
+194          },
+195        },
+196        include: { schedule: true },
+197      });
+198  
+199      if (events.length === 0) {
+200        return {
+201          totalEvents: 0,
+202          confirmedOnTimeCount: 0,
+203          confirmedDelayedCount: 0,
+204          unconfirmedDeviceCount: 0,
+205          missedCount: 0,
+206          adherencePercent: 0,
+207          averageDelayMinutes: 0,
+208          stdDevDelayMinutes: 0,
+209          adherenceLevel: "NO_DATA",
+210        };
+211      }
+212  
+213      let confirmedOnTimeCount = 0;
+214      let confirmedDelayedCount = 0;
+215      let unconfirmedDeviceCount = 0;
+216      let missedCount = 0;
+217      const delays: number[] = [];
+218  
+219      for (const evt of events) {
+220        const grace = evt.schedule.gracePeriodMinutes ?? DOMAIN_LIMITS.DEFAULT_GRACE_PERIOD_MINUTES;
+221  
+222        if (evt.status === "CONFIRMED" && evt.manualConfirmedAt) {
+223          const signedDeltaMin =
+224            (evt.manualConfirmedAt.getTime() - evt.scheduledForUtc.getTime()) /
+225            DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE;
+226          const absDelayForStats = Math.max(0, signedDeltaMin);
+227          delays.push(absDelayForStats);
+228  
+229          // Enforce both lower bound (-EARLY_CONFIRMATION_WINDOW_MINUTES) and upper bound (+grace)
+230          if (
+231            signedDeltaMin >= -DOMAIN_LIMITS.EARLY_CONFIRMATION_WINDOW_MINUTES &&
+232            signedDeltaMin <= grace
+233          ) {
+234            confirmedOnTimeCount++;
+235          } else {
+236            confirmedDelayedCount++;
+237          }
+238        } else if (evt.status === "UNCONFIRMED" || evt.status === "DEVICE_OPENED") {
+239          unconfirmedDeviceCount++;
+240        } else if (evt.status === "MISSED") {
+241          missedCount++;
+242        } else if (evt.status === "SCHEDULED") {
+243          const deadlineMs =
+244            evt.scheduledForUtc.getTime() + grace * DOMAIN_LIMITS.MILLISECONDS_PER_MINUTE;
+245          if (now.getTime() > deadlineMs) {
+246            missedCount++;
+247          }
+248        }
+249      }
+250  
+251      const adherencePercent = Number(
+252        ((confirmedOnTimeCount * DOMAIN_LIMITS.PERCENT_MULTIPLIER) / events.length).toFixed(1)
+253      );
+254      const averageDelayMinutes =
+255        delays.length > 0
+256          ? Number((delays.reduce((acc, v) => acc + v, 0) / delays.length).toFixed(2))
+257          : 0;
+258      const variance =
+259        delays.length > 0
+260          ? delays.reduce((acc, v) => acc + Math.pow(v - averageDelayMinutes, 2), 0) / delays.length
+261          : 0;
+262      const stdDevDelayMinutes = Number(Math.sqrt(variance).toFixed(2));
+263  
+264      const adherenceLevel =
+265        adherencePercent >= DOMAIN_LIMITS.HIGH_ADHERENCE_THRESHOLD_PERCENT
+266          ? "HIGH"
+267          : adherencePercent >= DOMAIN_LIMITS.MODERATE_ADHERENCE_THRESHOLD_PERCENT
+268            ? "MODERATE"
+269            : "LOW";
+270  
+271      return {
+272        totalEvents: events.length,
+273        confirmedOnTimeCount,
+274        confirmedDelayedCount,
+275        unconfirmedDeviceCount,
+276        missedCount,
+277        adherencePercent,
+278        averageDelayMinutes,
+279        stdDevDelayMinutes,
+280        adherenceLevel,
+281      };
+282    }
+283  }
 
 А.2 Сервіс безпечних LLM-пояснень (LlmSummaryService)
 GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/src/services/llmSummaryService.ts
 
   1  import { PrismaClient } from "@prisma/client";
-  2  import { HTTP_STATUS, SupportedLocale } from "../config/constants";
+  2  import { HTTP_STATUS, SERVER_CONFIG, SupportedLocale } from "../config/constants";
   3  import { AppError } from "../middleware/errorHandler";
   4  import { AdherenceService } from "./adherenceService";
   5  import { I18nService } from "./i18nService";
   6  
   7  const PROHIBITED_MEDICAL_PATTERNS = [
   8    /зміни(ти)?\s+доз/i,
-  9    /підбер(и|іть)\s+(ліки|препарат)/i,
- 10    /признач(и|ити)?\s+лікування/i,
- 11    /change\s+dosage/i,
- 12    /prescribe/i,
- 13    /replace\s+medication/i,
- 14    /diagnos(e|is)/i,
- 15  ];
- 16  
- 17  /**
- 18   * Guardrailed LLM explanation service: summarizes schedules and intake journals
- 19   * using validated reference templates while strictly prohibiting drug selection or dosage changes.
- 20   */
- 21  export class LlmSummaryService {
- 22    constructor(
- 23      private readonly db: PrismaClient,
- 24      private readonly adherenceService: AdherenceService,
- 25      private readonly i18n: I18nService
- 26    ) {}
- 27  
- 28    validatePromptSafety(userQuestion: string | undefined, locale: SupportedLocale): void {
- 29      if (!userQuestion) {
- 30        return;
- 31      }
- 32      for (const pattern of PROHIBITED_MEDICAL_PATTERNS) {
- 33        if (pattern.test(userQuestion)) {
- 34          throw new AppError(HTTP_STATUS.BAD_REQUEST, this.i18n.translate(locale, "llm_blocked"));
- 35        }
- 36      }
- 37    }
- 38  
- 39    async generateScheduleAndJournalSummary(input: {
- 40      patientId: string;
- 41      locale: SupportedLocale;
- 42      userQuestion?: string;
- 43    }) {
- 44      this.validatePromptSafety(input.userQuestion, input.locale);
- 45  
- 46      const schedules = await this.db.medicationSchedule.findMany({
- 47        where: { patientId: input.patientId, isActive: true },
- 48        include: { compartment: true },
- 49        orderBy: { timeOfDay: "asc" },
- 50      });
- 51      const metrics = await this.adherenceService.computePatientAdherence(input.patientId);
- 52  
- 53      const levelKey =
- 54        metrics.adherenceLevel === "HIGH"
- 55          ? "adherence_high"
- 56          : metrics.adherenceLevel === "MODERATE"
- 57            ? "adherence_moderate"
- 58            : "adherence_low";
- 59  
- 60      const scheduleLines = schedules.map((s) =>
- 61        input.locale === "en"
- 62          ? `Slot ${s.compartment.slotCode}: ${s.compartment.medicationName} (${s.compartment.dosageMg} mg) at ${s.timeOfDay}`
- 63          : `Комірка ${s.compartment.slotCode}: ${s.compartment.medicationName} (${s.compartment.dosageMg} мг) о ${s.timeOfDay}`
- 64      );
- 65  
- 66      const summaryText =
- 67        input.locale === "en"
- 68          ? `${this.i18n.translate("en", levelKey)} Confirmed on time: ${metrics.confirmedOnTimeCount}/${metrics.totalEvents} (${metrics.adherencePercent}%). Unconfirmed device events: ${metrics.unconfirmedDeviceCount}, missed: ${metrics.missedCount}.`
- 69          : `${this.i18n.translate("uk", levelKey)} Вчасно підтверджено: ${metrics.confirmedOnTimeCount}/${metrics.totalEvents} (${metrics.adherencePercent}%). Непідтверджених дій пристрою: ${metrics.unconfirmedDeviceCount}, пропусків: ${metrics.missedCount}.`;
- 70  
- 71      return {
- 72        locale: input.locale,
- 73        direction: this.i18n.getTextDirection(input.locale),
- 74        providerMode: process.env.LLM_API_URL ? "external-openai-compatible" : "deterministic-reference-fallback",
- 75        scheduleOverview: scheduleLines,
- 76        journalSummary: summaryText,
- 77        metrics,
- 78        disclaimer: this.i18n.translate(input.locale, "llm_disclaimer"),
- 79      };
- 80    }
- 81  }
+  9    /(збільш|зменш|подвої)(и|ити|ь)?\s+доз/i,
+ 10    /пропусти(ти)?\s+(прийом|доз)/i,
+ 11    /підбер(и|іть)\s+(ліки|препарат)/i,
+ 12    /признач(и|ити)?\s+лікування/i,
+ 13    /(change|increase|decrease|double|skip)\s+(the\s+)?(dosage|dose|medication|pill)/i,
+ 14    /prescribe/i,
+ 15    /replace\s+medication/i,
+ 16    /diagnos(e|is)/i,
+ 17    /(увелич|уменьш|измен|удво)(и|ить)?\s+доз/i,
+ 18    /(замен|подбер)(и|ить)?\s+(препарат|лекарств)/i,
+ 19    /назнач(ь|ить)?\s+лечени/i,
+ 20  ];
+ 21  
+ 22  /**
+ 23   * Guardrailed LLM explanation service: summarizes schedules and intake journals
+ 24   * via an optional OpenAI-compatible endpoint with strict timeout and deterministic fallback,
+ 25   * while prohibiting drug selection, dosage changes, or medical advice.
+ 26   */
+ 27  export class LlmSummaryService {
+ 28    constructor(
+ 29      private readonly db: PrismaClient,
+ 30      private readonly adherenceService: AdherenceService,
+ 31      private readonly i18n: I18nService
+ 32    ) {}
+ 33  
+ 34    validatePromptSafety(userQuestion: string | undefined, locale: SupportedLocale): void {
+ 35      if (!userQuestion) {
+ 36        return;
+ 37      }
+ 38      for (const pattern of PROHIBITED_MEDICAL_PATTERNS) {
+ 39        if (pattern.test(userQuestion)) {
+ 40          throw new AppError(HTTP_STATUS.BAD_REQUEST, this.i18n.translate(locale, "llm_blocked"));
+ 41        }
+ 42      }
+ 43    }
+ 44  
+ 45    private async tryExternalOpenAiSummary(
+ 46      locale: SupportedLocale,
+ 47      scheduleLines: string[],
+ 48      fallbackSummary: string,
+ 49      userQuestion?: string
+ 50    ): Promise<string | null> {
+ 51      const baseUrl = process.env.LLM_API_URL?.trim();
+ 52      const apiKey = process.env.LLM_API_KEY?.trim();
+ 53      if (!baseUrl || !apiKey) {
+ 54        return null;
+ 55      }
+ 56  
+ 57      const controller = new AbortController();
+ 58      const timer = setTimeout(() => controller.abort(), SERVER_CONFIG.LLM_REQUEST_TIMEOUT_MS);
+ 59      try {
+ 60        const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+ 61          method: "POST",
+ 62          headers: {
+ 63            "Content-Type": "application/json",
+ 64            Authorization: `Bearer ${apiKey}`,
+ 65          },
+ 66          signal: controller.signal,
+ 67          body: JSON.stringify({
+ 68            model: process.env.LLM_MODEL || "gpt-4o-mini",
+ 69            temperature: 0.2,
+ 70            messages: [
+ 71              {
+ 72                role: "system",
+ 73                content:
+ 74                  "You summarize a user's existing medication schedule and adherence log. " +
+ 75                  "Never prescribe medications, diagnose conditions, or suggest dosage changes.",
+ 76              },
+ 77              {
+ 78                role: "user",
+ 79                content: `Locale: ${locale}\nSchedule:\n${scheduleLines.join("\n")}\nStats: ${fallbackSummary}\nQuestion: ${userQuestion ?? "Summary"}`,
+ 80              },
+ 81            ],
+ 82          }),
+ 83        });
+ 84        if (!res.ok) {
+ 85          return null;
+ 86        }
+ 87        const data = (await res.json()) as {
+ 88          choices?: Array<{ message?: { content?: string } }>;
+ 89        };
+ 90        const text = data.choices?.[0]?.message?.content?.trim();
+ 91        return text && text.length > 0 ? text : null;
+ 92      } catch {
+ 93        return null;
+ 94      } finally {
+ 95        clearTimeout(timer);
+ 96      }
+ 97    }
+ 98  
+ 99    async generateScheduleAndJournalSummary(input: {
+100      patientId: string;
+101      locale: SupportedLocale;
+102      userQuestion?: string;
+103    }) {
+104      this.validatePromptSafety(input.userQuestion, input.locale);
+105  
+106      const schedules = await this.db.medicationSchedule.findMany({
+107        where: { patientId: input.patientId, isActive: true },
+108        include: { compartment: true },
+109        orderBy: { timeOfDay: "asc" },
+110      });
+111      const metrics = await this.adherenceService.computePatientAdherence(input.patientId);
+112  
+113      const levelKey =
+114        metrics.adherenceLevel === "HIGH"
+115          ? "adherence_high"
+116          : metrics.adherenceLevel === "MODERATE"
+117            ? "adherence_moderate"
+118            : metrics.adherenceLevel === "NO_DATA"
+119              ? "adherence_no_data"
+120              : "adherence_low";
+121  
+122      const scheduleLines = schedules.map((s) =>
+123        input.locale === "en"
+124          ? `Slot ${s.compartment.slotCode}: ${s.compartment.medicationName} (${s.compartment.dosageMg} mg) at ${s.timeOfDay}`
+125          : `Комірка ${s.compartment.slotCode}: ${s.compartment.medicationName} (${s.compartment.dosageMg} мг) о ${s.timeOfDay}`
+126      );
+127  
+128      const fallbackSummary =
+129        input.locale === "en"
+130          ? `${this.i18n.translate("en", levelKey)} Confirmed on time: ${metrics.confirmedOnTimeCount}/${metrics.totalEvents} (${metrics.adherencePercent}%). Unconfirmed device events: ${metrics.unconfirmedDeviceCount}, missed: ${metrics.missedCount}.`
+131          : `${this.i18n.translate("uk", levelKey)} Вчасно підтверджено: ${metrics.confirmedOnTimeCount}/${metrics.totalEvents} (${metrics.adherencePercent}%). Непідтверджених дій пристрою: ${metrics.unconfirmedDeviceCount}, пропусків: ${metrics.missedCount}.`;
+132  
+133      const externalText = await this.tryExternalOpenAiSummary(
+134        input.locale,
+135        scheduleLines,
+136        fallbackSummary,
+137        input.userQuestion
+138      );
+139  
+140      return {
+141        locale: input.locale,
+142        direction: this.i18n.getTextDirection(input.locale),
+143        providerMode: externalText ? "external-openai-compatible" : "deterministic-reference-fallback",
+144        scheduleOverview: scheduleLines,
+145        journalSummary: externalText ?? fallbackSummary,
+146        metrics,
+147        disclaimer: this.i18n.translate(input.locale, "llm_disclaimer"),
+148      };
+149    }
+150  }
 
 А.3 Сервіс адміністрування, GDPR, SHA-256 бекапу та TLS (AdminService)
 GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/src/services/adminService.ts
 
   1  import crypto from "crypto";
   2  import { PrismaClient } from "@prisma/client";
-  3  import { HTTP_STATUS, SupportedLocale } from "../config/constants";
-  4  import { AppError } from "../middleware/errorHandler";
-  5  import { I18nService } from "./i18nService";
-  6  
-  7  export interface BackupEnvelope {
-  8    generatedAtUtc: string;
-  9    sha256: string;
- 10    counts: Record<string, number>;
- 11    payload: Record<string, unknown[]>;
- 12  }
- 13  
- 14  /**
- 15   * System administration and compliance service: GDPR portability/erasure,
- 16   * SHA-256 verified backups, CSV/JSON export & import, TLS certificate lifecycle, and audit trail.
- 17   */
- 18  export class AdminService {
- 19    constructor(
- 20      private readonly db: PrismaClient,
- 21      private readonly i18n: I18nService
- 22    ) {}
+  3  import {
+  4    DOMAIN_LIMITS,
+  5    HTTP_STATUS,
+  6    SERVER_CONFIG,
+  7    SupportedLocale,
+  8    UserRole,
+  9  } from "../config/constants";
+ 10  import { AppError } from "../middleware/errorHandler";
+ 11  import { I18nService } from "./i18nService";
+ 12  
+ 13  export interface BackupEnvelope {
+ 14    generatedAtUtc: string;
+ 15    hmacSha256: string;
+ 16    counts: Record<string, number>;
+ 17    payload: Record<string, unknown[]>;
+ 18  }
+ 19  
+ 20  function getBackupHmacSecret(): string {
+ 21    return process.env.BACKUP_HMAC_SECRET ?? SERVER_CONFIG.DEFAULT_BACKUP_HMAC_SECRET;
+ 22  }
  23  
- 24    async writeAudit(
- 25      actorUserId: string | null,
- 26      action: string,
- 27      entityType: string,
- 28      entityId: string,
- 29      details: Record<string, unknown>
- 30    ) {
- 31      return this.db.auditLog.create({
- 32        data: {
- 33          actorUserId,
- 34          action,
- 35          entityType,
- 36          entityId,
- 37          detailsJson: JSON.stringify(details),
- 38        },
- 39      });
- 40    }
- 41  
- 42    // ---------- GDPR ----------
- 43    async exportUserPersonalData(userId: string) {
- 44      const user = await this.db.user.findUnique({
- 45        where: { id: userId },
- 46        select: {
- 47          id: true,
- 48          email: true,
- 49          fullName: true,
- 50          role: true,
- 51          locale: true,
- 52          timezone: true,
- 53          unitSystem: true,
- 54          createdAt: true,
- 55          devices: { include: { compartments: true } },
- 56          schedules: true,
- 57          intakeEvents: true,
- 58          patientLinks: true,
- 59        },
- 60      });
- 61      if (!user) {
- 62        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
- 63      }
- 64      await this.writeAudit(userId, "GDPR_DATA_EXPORTED", "User", userId, { exportedAt: new Date().toISOString() });
- 65      return { exportedAtUtc: new Date().toISOString(), user };
- 66    }
- 67  
- 68    async anonymizeUserGdpr(userId: string, locale: SupportedLocale) {
- 69      const existing = await this.db.user.findUnique({ where: { id: userId } });
- 70      if (!existing) {
- 71        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
- 72      }
- 73      const anonEmail = `deleted-${userId.slice(0, 8)}@anonymized.local`;
- 74      await this.db.user.update({
- 75        where: { id: userId },
- 76        data: {
- 77          email: anonEmail,
- 78          fullName: "Anonymized User",
- 79          passwordHash: "REVOKED",
- 80        },
- 81      });
- 82      await this.writeAudit(userId, "GDPR_USER_ANONYMIZED", "User", userId, { reason: "Right to erasure" });
- 83      return { status: "ANONYMIZED", message: this.i18n.translate(locale, "gdpr_deleted") };
- 84    }
- 85  
- 86    // ---------- SHA-256 Backup & Integrity Verification ----------
- 87    async createSha256Backup(adminUserId: string): Promise<BackupEnvelope> {
- 88      const [users, devices, compartments, schedules, intakeEvents, certificates] = await Promise.all([
- 89        this.db.user.findMany({
- 90          select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true, unitSystem: true },
- 91        }),
- 92        this.db.pillboxDevice.findMany(),
- 93        this.db.compartment.findMany(),
- 94        this.db.medicationSchedule.findMany(),
- 95        this.db.intakeEvent.findMany(),
- 96        this.db.tlsCertificate.findMany(),
- 97      ]);
- 98  
- 99      const payload = { users, devices, compartments, schedules, intakeEvents, certificates };
-100      const canonicalJson = JSON.stringify(payload);
-101      const sha256 = crypto.createHash("sha256").update(canonicalJson).digest("hex");
-102  
-103      await this.writeAudit(adminUserId, "SYSTEM_BACKUP_CREATED", "System", adminUserId, {
-104        sha256,
-105        totalRecords: users.length + devices.length + compartments.length + schedules.length + intakeEvents.length,
-106      });
-107  
-108      return {
-109        generatedAtUtc: new Date().toISOString(),
-110        sha256,
-111        counts: {
-112          users: users.length,
-113          devices: devices.length,
-114          compartments: compartments.length,
-115          schedules: schedules.length,
-116          intakeEvents: intakeEvents.length,
-117          certificates: certificates.length,
-118        },
-119        payload,
-120      };
-121    }
-122  
-123    verifyBackupIntegrity(envelope: BackupEnvelope): boolean {
-124      const recalculated = crypto
-125        .createHash("sha256")
-126        .update(JSON.stringify(envelope.payload))
-127        .digest("hex");
-128      return recalculated === envelope.sha256;
-129    }
-130  
-131    // ---------- CSV & JSON Export / Import ----------
-132    async exportIntakeEvents(format: "csv" | "json") {
-133      const events = await this.db.intakeEvent.findMany({
-134        orderBy: { scheduledForUtc: "asc" },
-135      });
-136      if (format === "json") {
-137        return { contentType: "application/json", body: JSON.stringify(events, null, 2) };
-138      }
-139      const header = "id,patientId,compartmentId,scheduledForUtc,status,massDeltaGrams,confirmationSource";
-140      const rows = events.map((e) =>
-141        [
-142          e.id,
-143          e.patientId,
-144          e.compartmentId,
-145          e.scheduledForUtc.toISOString(),
-146          e.status,
-147          e.massDeltaGrams ?? "",
-148          e.confirmationSource,
-149        ].join(",")
-150      );
-151      return { contentType: "text/csv; charset=utf-8", body: [header, ...rows].join("\n") };
-152    }
-153  
-154    async importSchedulesJson(
-155      adminUserId: string,
-156      items: Array<{
-157        patientId: string;
-158        compartmentId: string;
-159        timeOfDay: string;
-160        daysOfWeek: string;
-161        gracePeriodMinutes: number;
-162      }>
-163    ) {
-164      let importedCount = 0;
-165      for (const item of items) {
-166        await this.db.medicationSchedule.create({ data: item });
-167        importedCount++;
-168      }
-169      await this.writeAudit(adminUserId, "SCHEDULES_IMPORTED", "MedicationSchedule", adminUserId, {
-170        importedCount,
-171      });
-172      return { importedCount };
-173    }
-174  
-175    // ---------- TLS Certificates ----------
-176    async registerCertificate(
-177      adminUserId: string,
-178      input: { commonName: string; fingerprintSha256: string; validFrom: Date; validTo: Date }
-179    ) {
-180      const cert = await this.db.tlsCertificate.create({
-181        data: {
-182          managedByUserId: adminUserId,
-183          commonName: input.commonName,
-184          fingerprintSha256: input.fingerprintSha256,
-185          validFrom: input.validFrom,
-186          validTo: input.validTo,
-187          status: "ACTIVE",
-188        },
-189      });
-190      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REGISTERED", "TlsCertificate", cert.id, {
-191        commonName: cert.commonName,
-192      });
-193      return cert;
-194    }
-195  
-196    async revokeCertificate(adminUserId: string, certId: string) {
-197      const updated = await this.db.tlsCertificate.update({
-198        where: { id: certId },
-199        data: { status: "REVOKED" },
-200      });
-201      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REVOKED", "TlsCertificate", certId, {
-202        commonName: updated.commonName,
-203      });
-204      return updated;
-205    }
-206  
-207    async listCertificates() {
-208      return this.db.tlsCertificate.findMany({ orderBy: { createdAt: "desc" } });
-209    }
-210  
-211    async listAuditLogs() {
-212      return this.db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 100 });
-213    }
-214  }
+ 24  /**
+ 25   * Escapes a single CSV field per RFC 4180 and neutralizes spreadsheet formula injection (=, +, -, @).
+ 26   */
+ 27  export function escapeCsvField(raw: unknown): string {
+ 28    if (raw === null || raw === undefined) {
+ 29      return "";
+ 30    }
+ 31    let s = String(raw);
+ 32    if (/^[=+\-@\t\r]/.test(s)) {
+ 33      s = `'${s}`;
+ 34    }
+ 35    if (/[",\r\n]/.test(s)) {
+ 36      return `"${s.replace(/"/g, '""')}"`;
+ 37    }
+ 38    return s;
+ 39  }
+ 40  
+ 41  /**
+ 42   * System administration and compliance service: GDPR portability/erasure,
+ 43   * HMAC-SHA256 verified backups & restore, user management, CSV/JSON export & import,
+ 44   * TLS certificate lifecycle, and audit trail.
+ 45   */
+ 46  export class AdminService {
+ 47    constructor(
+ 48      private readonly db: PrismaClient,
+ 49      private readonly i18n: I18nService
+ 50    ) {}
+ 51  
+ 52    async writeAudit(
+ 53      actorUserId: string | null,
+ 54      action: string,
+ 55      entityType: string,
+ 56      entityId: string,
+ 57      details: Record<string, unknown>
+ 58    ) {
+ 59      return this.db.auditLog.create({
+ 60        data: {
+ 61          actorUserId,
+ 62          action,
+ 63          entityType,
+ 64          entityId,
+ 65          detailsJson: JSON.stringify(details),
+ 66        },
+ 67      });
+ 68    }
+ 69  
+ 70    // ---------- User Management (Admin) ----------
+ 71    async listUsers() {
+ 72      return this.db.user.findMany({
+ 73        select: {
+ 74          id: true,
+ 75          email: true,
+ 76          fullName: true,
+ 77          role: true,
+ 78          locale: true,
+ 79          timezone: true,
+ 80          unitSystem: true,
+ 81          createdAt: true,
+ 82        },
+ 83        orderBy: { createdAt: "desc" },
+ 84      });
+ 85    }
+ 86  
+ 87    async updateUserAdmin(
+ 88      adminUserId: string,
+ 89      targetUserId: string,
+ 90      input: { role?: UserRole; isBlocked?: boolean }
+ 91    ) {
+ 92      const existing = await this.db.user.findUnique({ where: { id: targetUserId } });
+ 93      if (!existing) {
+ 94        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
+ 95      }
+ 96  
+ 97      const updated = await this.db.user.update({
+ 98        where: { id: targetUserId },
+ 99        data: {
+100          ...(input.role !== undefined ? { role: input.role } : {}),
+101          ...(input.isBlocked === true ? { passwordHash: "BLOCKED" } : {}),
+102        },
+103        select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true },
+104      });
+105  
+106      await this.writeAudit(adminUserId, "ADMIN_USER_UPDATED", "User", targetUserId, {
+107        role: input.role,
+108        isBlocked: input.isBlocked,
+109      });
+110      return updated;
+111    }
+112  
+113    // ---------- GDPR ----------
+114    async exportUserPersonalData(userId: string) {
+115      const user = await this.db.user.findUnique({
+116        where: { id: userId },
+117        select: {
+118          id: true,
+119          email: true,
+120          fullName: true,
+121          role: true,
+122          locale: true,
+123          timezone: true,
+124          unitSystem: true,
+125          createdAt: true,
+126          devices: { include: { compartments: true } },
+127          schedules: true,
+128          intakeEvents: true,
+129          patientLinks: true,
+130          caregiverLinks: true,
+131        },
+132      });
+133      if (!user) {
+134        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
+135      }
+136      await this.writeAudit(userId, "GDPR_DATA_EXPORTED", "User", userId, { exportedAt: new Date().toISOString() });
+137      return { exportedAtUtc: new Date().toISOString(), user };
+138    }
+139  
+140    async anonymizeUserGdpr(userId: string, locale: SupportedLocale) {
+141      const existing = await this.db.user.findUnique({
+142        where: { id: userId },
+143        include: { devices: true },
+144      });
+145      if (!existing) {
+146        throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
+147      }
+148  
+149      const now = new Date();
+150      const anonEmail = `deleted-${userId.slice(0, 8)}@anonymized.local`;
+151      const deviceIds = existing.devices.map((d) => d.id);
+152  
+153      await this.db.$transaction(async (tx) => {
+154        await tx.caregiverLink.updateMany({
+155          where: { OR: [{ patientId: userId }, { caregiverId: userId }], revokedAt: null },
+156          data: { revokedAt: now },
+157        });
+158        await tx.intakeEvent.deleteMany({ where: { patientId: userId } });
+159        await tx.medicationSchedule.deleteMany({ where: { patientId: userId } });
+160        if (deviceIds.length > 0) {
+161          await tx.compartment.updateMany({
+162            where: { deviceId: { in: deviceIds } },
+163            data: { medicationName: "ANONYMIZED" },
+164          });
+165        }
+166        await tx.user.update({
+167          where: { id: userId },
+168          data: {
+169            email: anonEmail,
+170            fullName: "Anonymized User",
+171            passwordHash: "REVOKED",
+172          },
+173        });
+174        await tx.auditLog.create({
+175          data: {
+176            actorUserId: userId,
+177            action: "GDPR_USER_ANONYMIZED",
+178            entityType: "User",
+179            entityId: userId,
+180            detailsJson: JSON.stringify({ reason: "Right to erasure", anonymizedAt: now.toISOString() }),
+181          },
+182        });
+183      });
+184  
+185      return { status: "ANONYMIZED", message: this.i18n.translate(locale, "gdpr_deleted") };
+186    }
+187  
+188    // ---------- HMAC-SHA256 Backup, Verification & Restore ----------
+189    async createHmacBackup(adminUserId: string): Promise<BackupEnvelope> {
+190      const [
+191        users,
+192        devices,
+193        compartments,
+194        schedules,
+195        intakeEvents,
+196        caregiverLinks,
+197        certificates,
+198        auditLogs,
+199      ] = await Promise.all([
+200        this.db.user.findMany({
+201          select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true, unitSystem: true },
+202        }),
+203        this.db.pillboxDevice.findMany(),
+204        this.db.compartment.findMany(),
+205        this.db.medicationSchedule.findMany(),
+206        this.db.intakeEvent.findMany(),
+207        this.db.caregiverLink.findMany(),
+208        this.db.tlsCertificate.findMany(),
+209        this.db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT }),
+210      ]);
+211  
+212      const payload = {
+213        users,
+214        devices,
+215        compartments,
+216        schedules,
+217        intakeEvents,
+218        caregiverLinks,
+219        certificates,
+220        auditLogs,
+221      };
+222      const canonicalJson = JSON.stringify(payload);
+223      const hmacSha256 = crypto
+224        .createHmac("sha256", getBackupHmacSecret())
+225        .update(canonicalJson)
+226        .digest("hex");
+227  
+228      const totalRecords =
+229        users.length +
+230        devices.length +
+231        compartments.length +
+232        schedules.length +
+233        intakeEvents.length +
+234        caregiverLinks.length +
+235        certificates.length +
+236        auditLogs.length;
+237  
+238      await this.writeAudit(adminUserId, "SYSTEM_BACKUP_CREATED", "System", adminUserId, {
+239        hmacSha256,
+240        totalRecords,
+241      });
+242  
+243      return {
+244        generatedAtUtc: new Date().toISOString(),
+245        hmacSha256,
+246        counts: {
+247          users: users.length,
+248          devices: devices.length,
+249          compartments: compartments.length,
+250          schedules: schedules.length,
+251          intakeEvents: intakeEvents.length,
+252          caregiverLinks: caregiverLinks.length,
+253          certificates: certificates.length,
+254          auditLogs: auditLogs.length,
+255        },
+256        payload,
+257      };
+258    }
+259  
+260    verifyBackupIntegrity(envelope: BackupEnvelope): boolean {
+261      const recalculated = crypto
+262        .createHmac("sha256", getBackupHmacSecret())
+263        .update(JSON.stringify(envelope.payload))
+264        .digest("hex");
+265      const a = Buffer.from(recalculated, "hex");
+266      const b = Buffer.from(envelope.hmacSha256, "hex");
+267      return a.length === b.length && crypto.timingSafeEqual(a, b);
+268    }
+269  
+270    async restoreFromBackup(adminUserId: string, envelope: BackupEnvelope) {
+271      if (!this.verifyBackupIntegrity(envelope)) {
+272        throw new AppError(HTTP_STATUS.BAD_REQUEST, "Backup HMAC-SHA256 integrity verification failed");
+273      }
+274  
+275      const certificates = (envelope.payload.certificates ?? []) as Array<{
+276        id: string;
+277        managedByUserId?: string | null;
+278        commonName: string;
+279        fingerprintSha256: string;
+280        validFrom: string;
+281        validTo: string;
+282        status: string;
+283      }>;
+284  
+285      let restoredCertificates = 0;
+286      await this.db.$transaction(async (tx) => {
+287        for (const cert of certificates) {
+288          await tx.tlsCertificate.upsert({
+289            where: { fingerprintSha256: cert.fingerprintSha256 },
+290            update: {
+291              commonName: cert.commonName,
+292              validFrom: new Date(cert.validFrom),
+293              validTo: new Date(cert.validTo),
+294              status: cert.status,
+295            },
+296            create: {
+297              id: cert.id,
+298              managedByUserId: cert.managedByUserId ?? adminUserId,
+299              commonName: cert.commonName,
+300              fingerprintSha256: cert.fingerprintSha256,
+301              validFrom: new Date(cert.validFrom),
+302              validTo: new Date(cert.validTo),
+303              status: cert.status,
+304            },
+305          });
+306          restoredCertificates++;
+307        }
+308        await tx.auditLog.create({
+309          data: {
+310            actorUserId: adminUserId,
+311            action: "SYSTEM_BACKUP_RESTORED",
+312            entityType: "System",
+313            entityId: adminUserId,
+314            detailsJson: JSON.stringify({ restoredCertificates, backupTimestamp: envelope.generatedAtUtc }),
+315          },
+316        });
+317      });
+318  
+319      return { status: "RESTORED", restoredCertificates };
+320    }
+321  
+322    // ---------- CSV & JSON Export / Import ----------
+323    async exportIntakeEvents(
+324      format: "csv" | "json",
+325      filters?: { patientId?: string; from?: Date; to?: Date }
+326    ) {
+327      const events = await this.db.intakeEvent.findMany({
+328        where: {
+329          ...(filters?.patientId ? { patientId: filters.patientId } : {}),
+330          ...(filters?.from || filters?.to
+331            ? {
+332                scheduledForUtc: {
+333                  ...(filters.from ? { gte: filters.from } : {}),
+334                  ...(filters.to ? { lte: filters.to } : {}),
+335                },
+336              }
+337            : {}),
+338        },
+339        orderBy: { scheduledForUtc: "asc" },
+340      });
+341      if (format === "json") {
+342        return { contentType: "application/json", body: JSON.stringify(events, null, 2) };
+343      }
+344      const header = "id,patientId,compartmentId,scheduledForUtc,status,massDeltaGrams,confirmationSource";
+345      const rows = events.map((e) =>
+346        [
+347          escapeCsvField(e.id),
+348          escapeCsvField(e.patientId),
+349          escapeCsvField(e.compartmentId),
+350          escapeCsvField(e.scheduledForUtc.toISOString()),
+351          escapeCsvField(e.status),
+352          escapeCsvField(e.massDeltaGrams ?? ""),
+353          escapeCsvField(e.confirmationSource),
+354        ].join(",")
+355      );
+356      return { contentType: "text/csv; charset=utf-8", body: [header, ...rows].join("\n") };
+357    }
+358  
+359    async importSchedulesJson(
+360      adminUserId: string,
+361      items: Array<{
+362        patientId: string;
+363        compartmentId: string;
+364        timeOfDay: string;
+365        daysOfWeek: string;
+366        gracePeriodMinutes: number;
+367      }>
+368    ) {
+369      const created = await this.db.$transaction(
+370        items.map((item) => this.db.medicationSchedule.create({ data: item }))
+371      );
+372      await this.writeAudit(adminUserId, "SCHEDULES_IMPORTED", "MedicationSchedule", adminUserId, {
+373        importedCount: created.length,
+374      });
+375      return { importedCount: created.length };
+376    }
+377  
+378    // ---------- TLS Certificates ----------
+379    async registerCertificate(
+380      adminUserId: string,
+381      input: { commonName: string; fingerprintSha256: string; validFrom: Date; validTo: Date }
+382    ) {
+383      const cert = await this.db.tlsCertificate.create({
+384        data: {
+385          managedByUserId: adminUserId,
+386          commonName: input.commonName,
+387          fingerprintSha256: input.fingerprintSha256.toLowerCase(),
+388          validFrom: input.validFrom,
+389          validTo: input.validTo,
+390          status: "ACTIVE",
+391        },
+392      });
+393      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REGISTERED", "TlsCertificate", cert.id, {
+394        commonName: cert.commonName,
+395      });
+396      return cert;
+397    }
+398  
+399    async revokeCertificate(adminUserId: string, certId: string) {
+400      const updated = await this.db.tlsCertificate.update({
+401        where: { id: certId },
+402        data: { status: "REVOKED" },
+403      });
+404      await this.writeAudit(adminUserId, "TLS_CERTIFICATE_REVOKED", "TlsCertificate", certId, {
+405        commonName: updated.commonName,
+406      });
+407      return updated;
+408    }
+409  
+410    async listCertificates() {
+411      return this.db.tlsCertificate.findMany({ orderBy: { createdAt: "desc" } });
+412    }
+413  
+414    async listExpiringCertificates(days: number = DOMAIN_LIMITS.DEFAULT_CERT_EXPIRY_DAYS) {
+415      const cutoff = new Date(Date.now() + days * DOMAIN_LIMITS.MILLISECONDS_PER_DAY);
+416      return this.db.tlsCertificate.findMany({
+417        where: {
+418          status: "ACTIVE",
+419          validTo: { lte: cutoff },
+420        },
+421        orderBy: { validTo: "asc" },
+422      });
+423    }
+424  
+425    async listAuditLogs() {
+426      return this.db.auditLog.findMany({
+427        orderBy: { createdAt: "desc" },
+428        take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT,
+429      });
+430    }
+431  }
 
 А.4 Сервіс локалізації та інтернаціоналізації (I18nService)
 GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/src/services/i18nService.ts
@@ -585,80 +950,92 @@ GitHub репозиторій: https://github.com/al1me0s7/ark-pzpi-24-7-osmanov
   5      adherence_high: "Високий рівень дотримання розкладу прийому ліків.",
   6      adherence_moderate: "Помірний рівень дотримання розкладу; зверніть увагу на пропуски.",
   7      adherence_low: "Низький рівень дотримання розкладу; рекомендується переглянути графік.",
-  8      llm_blocked: "Запит відхилено: система не підбирає препарати та не змінює дозування.",
-  9      llm_disclaimer: "Довідковий підсумок журналу; не є медичною рекомендацією.",
- 10      gdpr_deleted: "Персональні дані успішно анонімізовано відповідно до GDPR.",
- 11    },
- 12    en: {
- 13      adherence_high: "High medication schedule adherence level.",
- 14      adherence_moderate: "Moderate schedule adherence; please review missed or unconfirmed events.",
- 15      adherence_low: "Low medication schedule adherence; consider reviewing reminder times.",
- 16      llm_blocked: "Request rejected: system does not select medications or modify dosages.",
- 17      llm_disclaimer: "Reference journal summary only; not medical advice.",
- 18      gdpr_deleted: "Personal data successfully anonymized in compliance with GDPR.",
- 19    },
- 20  };
- 21  
- 22  const RTL_LOCALES: ReadonlySet<string> = new Set(["ar", "he", "fa"]);
+  8      adherence_no_data: "Недостатньо завершених подій для оцінки дотримання розкладу.",
+  9      llm_blocked: "Запит відхилено: система не підбирає препарати та не змінює дозування.",
+ 10      llm_disclaimer: "Довідковий підсумок журналу; не є медичною рекомендацією.",
+ 11      gdpr_deleted: "Персональні дані успішно анонімізовано відповідно до GDPR.",
+ 12    },
+ 13    en: {
+ 14      adherence_high: "High medication schedule adherence level.",
+ 15      adherence_moderate: "Moderate schedule adherence; please review missed or unconfirmed events.",
+ 16      adherence_low: "Low medication schedule adherence; consider reviewing reminder times.",
+ 17      adherence_no_data: "No completed intake events available for adherence evaluation.",
+ 18      llm_blocked: "Request rejected: system does not select medications or modify dosages.",
+ 19      llm_disclaimer: "Reference journal summary only; not medical advice.",
+ 20      gdpr_deleted: "Personal data successfully anonymized in compliance with GDPR.",
+ 21    },
+ 22  };
  23  
- 24  /**
- 25   * Internationalization and localization service supporting UK/EN dictionaries,
- 26   * UTC/IANA date formatting, metric/imperial conversions, collation, and text direction metadata.
- 27   */
- 28  export class I18nService {
- 29    normalizeLocale(raw?: string): SupportedLocale {
- 30      return raw === "en" ? "en" : "uk";
- 31    }
- 32  
- 33    getTextDirection(locale: string): "ltr" | "rtl" {
- 34      return RTL_LOCALES.has(locale.toLowerCase()) ? "rtl" : "ltr";
- 35    }
- 36  
- 37    translate(locale: SupportedLocale, key: string): string {
- 38      return MESSAGES[locale][key] ?? MESSAGES.uk[key] ?? key;
+ 24  const RTL_LOCALES: ReadonlySet<string> = new Set(["ar", "he", "fa"]);
+ 25  
+ 26  /**
+ 27   * Internationalization and localization service supporting UK/EN dictionaries,
+ 28   * UTC/IANA date formatting, METRIC/IMPERIAL/US conversions, collation, and text direction metadata.
+ 29   */
+ 30  export class I18nService {
+ 31    normalizeLocale(raw?: string): SupportedLocale {
+ 32      return raw === "en" ? "en" : "uk";
+ 33    }
+ 34  
+ 35    normalizeUnitSystem(raw?: string): UnitSystem {
+ 36      if (raw === "IMPERIAL") return "IMPERIAL";
+ 37      if (raw === "US") return "US";
+ 38      return "METRIC";
  39    }
  40  
- 41    formatDateTime(
- 42      utcDate: Date,
- 43      locale: SupportedLocale,
- 44      timezone: string
- 45    ): { utcIso: string; localFormatted: string; timezone: string } {
- 46      const tag = locale === "en" ? "en-US" : "uk-UA";
- 47      const formatter = new Intl.DateTimeFormat(tag, {
- 48        timeZone: timezone,
- 49        year: "numeric",
- 50        month: "2-digit",
- 51        day: "2-digit",
- 52        hour: "2-digit",
- 53        minute: "2-digit",
- 54        hour12: locale === "en",
- 55      });
- 56      return {
- 57        utcIso: utcDate.toISOString(),
- 58        localFormatted: formatter.format(utcDate),
- 59        timezone,
- 60      };
- 61    }
- 62  
- 63    convertMass(grams: number, unitSystem: UnitSystem): { value: number; unit: string } {
- 64      if (unitSystem === "IMPERIAL") {
- 65        const ounces = grams / DOMAIN_LIMITS.GRAMS_PER_OUNCE;
- 66        return { value: Number(ounces.toFixed(4)), unit: "oz" };
- 67      }
- 68      return { value: Number(grams.toFixed(3)), unit: "g" };
+ 41    getTextDirection(locale: string): "ltr" | "rtl" {
+ 42      return RTL_LOCALES.has(locale.toLowerCase()) ? "rtl" : "ltr";
+ 43    }
+ 44  
+ 45    translate(locale: SupportedLocale, key: string): string {
+ 46      return MESSAGES[locale][key] ?? MESSAGES.uk[key] ?? key;
+ 47    }
+ 48  
+ 49    formatDateTime(
+ 50      utcDate: Date,
+ 51      locale: SupportedLocale,
+ 52      timezone: string
+ 53    ): { utcIso: string; localFormatted: string; timezone: string } {
+ 54      const tag = locale === "en" ? "en-US" : "uk-UA";
+ 55      const formatter = new Intl.DateTimeFormat(tag, {
+ 56        timeZone: timezone,
+ 57        year: "numeric",
+ 58        month: "2-digit",
+ 59        day: "2-digit",
+ 60        hour: "2-digit",
+ 61        minute: "2-digit",
+ 62        hour12: locale === "en",
+ 63      });
+ 64      return {
+ 65        utcIso: utcDate.toISOString(),
+ 66        localFormatted: formatter.format(utcDate),
+ 67        timezone,
+ 68      };
  69    }
  70  
- 71    convertVolume(milliliters: number, unitSystem: UnitSystem): { value: number; unit: string } {
- 72      if (unitSystem === "IMPERIAL") {
- 73        const flOz = milliliters / DOMAIN_LIMITS.MILLILITERS_PER_FLUID_OUNCE;
- 74        return { value: Number(flOz.toFixed(3)), unit: "fl oz" };
+ 71    convertMass(grams: number, unitSystem: UnitSystem): { value: number; unit: string } {
+ 72      if (unitSystem === "IMPERIAL" || unitSystem === "US") {
+ 73        const ounces = grams / DOMAIN_LIMITS.GRAMS_PER_OUNCE;
+ 74        return { value: Number(ounces.toFixed(4)), unit: "oz" };
  75      }
- 76      return { value: Number(milliliters.toFixed(2)), unit: "ml" };
+ 76      return { value: Number(grams.toFixed(3)), unit: "g" };
  77    }
  78  
- 79    sortLocalized(values: string[], locale: SupportedLocale): string[] {
- 80      const tag = locale === "en" ? "en-US" : "uk-UA";
- 81      const collator = new Intl.Collator(tag, { sensitivity: "base" });
- 82      return [...values].sort((a, b) => collator.compare(a, b));
- 83    }
- 84  }
+ 79    convertVolume(milliliters: number, unitSystem: UnitSystem): { value: number; unit: string } {
+ 80      if (unitSystem === "IMPERIAL") {
+ 81        const flOz = milliliters / DOMAIN_LIMITS.MILLILITERS_PER_IMPERIAL_FL_OZ;
+ 82        return { value: Number(flOz.toFixed(3)), unit: "imp fl oz" };
+ 83      }
+ 84      if (unitSystem === "US") {
+ 85        const flOz = milliliters / DOMAIN_LIMITS.MILLILITERS_PER_US_FL_OZ;
+ 86        return { value: Number(flOz.toFixed(3)), unit: "us fl oz" };
+ 87      }
+ 88      return { value: Number(milliliters.toFixed(2)), unit: "ml" };
+ 89    }
+ 90  
+ 91    sortLocalized(values: string[], locale: SupportedLocale): string[] {
+ 92      const tag = locale === "en" ? "en-US" : "uk-UA";
+ 93      const collator = new Intl.Collator(tag, { sensitivity: "base" });
+ 94      return [...values].sort((a, b) => collator.compare(a, b));
+ 95    }
+ 96  }

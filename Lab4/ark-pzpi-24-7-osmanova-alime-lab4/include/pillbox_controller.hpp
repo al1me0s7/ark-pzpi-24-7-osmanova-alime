@@ -22,8 +22,8 @@
 namespace doseguard {
 
 /**
- * Thread-safe fixed-capacity command queue for BLE callbacks and Serial CLI.
- * Uses zero dynamic allocation (no new/delete) to avoid heap fragmentation and leaks.
+ * Thread-safe fixed-capacity command queue for BLE / Serial CLI input.
+ * Uses zero dynamic allocation (no new/delete) to avoid heap fragmentation.
  */
 class CommandQueue {
 public:
@@ -89,13 +89,14 @@ private:
 };
 
 /**
- * Fixed-capacity FIFO buffer for offline telemetry persistence during Wi-Fi outages.
+ * Fixed-capacity FIFO buffer (64 events; oldest overwritten on overflow)
+ * for offline telemetry persistence during Wi-Fi outages.
+ * Distinguishes retryable errors (stop & keep) from permanent 4xx errors (drop).
  */
 class OfflineEventQueue {
 public:
   bool enqueue(const TelemetryEvent& evt) {
     if (count_ >= limits::MAX_OFFLINE_EVENTS) {
-      // Overwrite oldest item to keep the buffer bounded
       head_ = (head_ + 1) % limits::MAX_OFFLINE_EVENTS;
       --count_;
     }
@@ -107,15 +108,18 @@ public:
 
   std::size_t pendingCount() const { return count_; }
 
-  std::size_t flush(const std::function<bool(const TelemetryEvent&)>& sender) {
+  std::size_t flush(const std::function<TransportOutcome(const TelemetryEvent&)>& sender) {
     std::size_t delivered = 0;
     while (count_ > 0) {
-      if (!sender(items_[head_])) {
+      const TransportOutcome outcome = sender(items_[head_]);
+      if (outcome == TransportOutcome::RETRYABLE_ERROR) {
         break;
       }
       head_ = (head_ + 1) % limits::MAX_OFFLINE_EVENTS;
       --count_;
-      ++delivered;
+      if (outcome == TransportOutcome::OK) {
+        ++delivered;
+      }
     }
     return delivered;
   }
@@ -153,77 +157,90 @@ private:
 
 /**
  * Serializes IoT events into JSON payloads strictly compatible with DoseGuard Lab 3 REST API.
+ * Provides fixed-buffer snprintf methods for zero-heap ESP32 transport and std::string wrappers.
  */
 class JsonContractSerializer {
 public:
-  static std::string toSchedulePayload(const TelemetryEvent& evt) {
-    char buf[512];
+  static void writeSchedulePayload(const TelemetryEvent& evt, char* buf, std::size_t bufSize) {
     std::snprintf(
         buf,
-        sizeof(buf),
+        bufSize,
         "{\"scheduleId\":\"%s\",\"compartmentId\":\"%s\",\"patientId\":\"%s\",\"slotCode\":\"%s\",\"scheduledForUtc\":\"%s\"}",
         evt.scheduleId.data,
         evt.compartmentId.data,
         evt.patientId.data,
         evt.slotCode.data,
         evt.timestampIso.data);
-    return std::string(buf);
   }
 
-  static std::string toTelemetryPayload(const TelemetryEvent& evt) {
-    char buf[384];
+  static void writeTelemetryPayload(const TelemetryEvent& evt, char* buf, std::size_t bufSize) {
     if (evt.hasMassDelta) {
       std::snprintf(
           buf,
-          sizeof(buf),
+          bufSize,
           "{\"deviceOpenedAt\":\"%s\",\"massDeltaGrams\":%.2f}",
           evt.timestampIso.data,
           evt.massDeltaGrams);
     } else {
       std::snprintf(
           buf,
-          sizeof(buf),
+          bufSize,
           "{\"deviceOpenedAt\":\"%s\"}",
           evt.timestampIso.data);
     }
+  }
+
+  static void writeConfirmPayload(const TelemetryEvent& evt, char* buf, std::size_t bufSize) {
+    std::snprintf(
+        buf,
+        bufSize,
+        "{\"confirmedAt\":\"%s\",\"source\":\"%s\"}",
+        evt.timestampIso.data,
+        evt.confirmationSource.empty() ? "BUTTON" : evt.confirmationSource.data);
+  }
+
+  static std::string toSchedulePayload(const TelemetryEvent& evt) {
+    char buf[512];
+    writeSchedulePayload(evt, buf, sizeof(buf));
+    return std::string(buf);
+  }
+
+  static std::string toTelemetryPayload(const TelemetryEvent& evt) {
+    char buf[384];
+    writeTelemetryPayload(evt, buf, sizeof(buf));
     return std::string(buf);
   }
 
   static std::string toConfirmPayload(const TelemetryEvent& evt) {
     char buf[256];
-    std::snprintf(
-        buf,
-        sizeof(buf),
-        "{\"confirmedAt\":\"%s\",\"source\":\"%s\"}",
-        evt.timestampIso.data,
-        evt.confirmationSource.empty() ? "BUTTON" : evt.confirmationSource.data);
+    writeConfirmPayload(evt, buf, sizeof(buf));
     return std::string(buf);
   }
 
-  /**
-   * Extracts server-generated event UUID from POST /intake-events/schedule response
-   * of shape {"event":{"id":"<uuid>",...},"deduplicated":false}.
-   */
-  static bool extractServerEventId(const std::string& responseJson, char* out, std::size_t outSize) {
-    if (!out || outSize < 2) {
+  static bool extractServerEventId(const char* responseJson, char* out, std::size_t outSize) {
+    if (!responseJson || !out || outSize < 2) {
       return false;
     }
-    const std::size_t idKeyPos = responseJson.find("\"id\":\"");
-    if (idKeyPos == std::string::npos) {
+    const char* idKey = std::strstr(responseJson, "\"id\":\"");
+    if (!idKey) {
       return false;
     }
-    const std::size_t valStart = idKeyPos + 6;
-    const std::size_t valEnd = responseJson.find('"', valStart);
-    if (valEnd == std::string::npos || valEnd <= valStart) {
+    const char* valStart = idKey + 6;
+    const char* valEnd = std::strchr(valStart, '"');
+    if (!valEnd || valEnd <= valStart) {
       return false;
     }
-    const std::size_t len = valEnd - valStart;
+    const std::size_t len = static_cast<std::size_t>(valEnd - valStart);
     if (len >= outSize) {
       return false;
     }
-    std::memcpy(out, responseJson.data() + valStart, len);
+    std::memcpy(out, valStart, len);
     out[len] = '\0';
     return true;
+  }
+
+  static bool extractServerEventId(const std::string& responseJson, char* out, std::size_t outSize) {
+    return extractServerEventId(responseJson.c_str(), out, outSize);
   }
 };
 
@@ -242,6 +259,18 @@ inline BleCommand parseCliCommand(const char* line) {
     cmd.kind = CommandKind::TARE;
   } else if (std::strncmp(line, "STATUS", 6) == 0) {
     cmd.kind = CommandKind::STATUS;
+  } else if (std::strncmp(line, "SET_API ", 8) == 0) {
+    char urlBuf[92] = {};
+    if (std::sscanf(line + 8, "%91s", urlBuf) == 1) {
+      cmd.kind = CommandKind::SET_API;
+      cmd.arg1.assign(urlBuf);
+    }
+  } else if (std::strncmp(line, "SET_TOKEN ", 10) == 0) {
+    char tokBuf[92] = {};
+    if (std::sscanf(line + 10, "%91s", tokBuf) == 1) {
+      cmd.kind = CommandKind::SET_TOKEN;
+      cmd.arg1.assign(tokBuf);
+    }
   } else if (std::strncmp(line, "SET_SLOT ", 9) == 0) {
     char slotBuf[32] = {};
     char medBuf[64] = {};
@@ -266,24 +295,37 @@ inline BleCommand parseCliCommand(const char* line) {
 
 /**
  * Core event-driven FSM for the DoseGuard ESP32 smart pillbox.
+ * Maintains per-slot activeEventId and stabilization state.
  */
 class PillboxController {
 public:
-  using TransportFn = std::function<bool(const TelemetryEvent&)>;
+  using TransportFn = std::function<TransportOutcome(const TelemetryEvent&)>;
 
   void setTransport(TransportFn fn) { transport_ = std::move(fn); }
   void setWifiConnected(bool connected) { wifiConnected_ = connected; }
   bool isWifiConnected() const { return wifiConnected_; }
   bool isSessionStopped() const { return sessionStopped_; }
   void resumeSession() { sessionStopped_ = false; }
-  void setActiveEventId(const char* serverEventId) { activeEventId_.assign(serverEventId); }
-  const char* activeEventId() const { return activeEventId_.data; }
 
   TlsConfig& tlsConfig() { return tlsConfig_; }
   const TlsConfig& tlsConfig() const { return tlsConfig_; }
   CommandQueue& commandQueue() { return cmdQueue_; }
   WeightStabilizer& stabilizer() { return stabilizer_; }
   std::size_t pendingOfflineCount() const { return offlineQueue_.pendingCount(); }
+
+  void setSlotActiveEventId(const char* slotCode, const char* serverEventId) {
+    for (std::size_t i = 0; i < slotCount_; ++i) {
+      if (slots_[i].slotCode.equals(slotCode)) {
+        slots_[i].activeEventId.assign(serverEventId);
+        return;
+      }
+    }
+  }
+
+  const char* slotActiveEventId(const char* slotCode) const {
+    const CompartmentSlot* s = findSlot(slotCode);
+    return s ? s->activeEventId.data : "";
+  }
 
   bool configureSlot(const char* slotCode, const char* compartmentId, const char* medName, double tareGrams) {
     for (std::size_t i = 0; i < slotCount_; ++i) {
@@ -305,6 +347,15 @@ public:
     return true;
   }
 
+  CompartmentSlot* findSlotMut(const char* slotCode) {
+    for (std::size_t i = 0; i < slotCount_; ++i) {
+      if (slots_[i].slotCode.equals(slotCode)) {
+        return &slots_[i];
+      }
+    }
+    return nullptr;
+  }
+
   const CompartmentSlot* findSlot(const char* slotCode) const {
     for (std::size_t i = 0; i < slotCount_; ++i) {
       if (slots_[i].slotCode.equals(slotCode)) {
@@ -323,17 +374,22 @@ public:
   }
 
   /**
-   * Evaluates local DS3231 UTC time against stored schedules.
+   * Evaluates local RTC UTC time against stored schedules (respecting daysOfWeekMask).
    * Deduplicates reminders via idempotency key unified with Lab 3 server:
    * scheduleId:slotCode:YYYY-MM-DDTHH:MM.
+   * dayOfWeek: 1 = Monday .. 7 = Sunday.
    */
   std::size_t evaluateLocalSchedule(
       std::uint16_t year,
       std::uint8_t month,
       std::uint8_t day,
       std::uint8_t hourUtc,
-      std::uint8_t minuteUtc) {
+      std::uint8_t minuteUtc,
+      std::uint8_t dayOfWeek = 1) {
     std::size_t triggered = 0;
+    const std::uint8_t dayBit =
+        (dayOfWeek >= 1 && dayOfWeek <= 7) ? static_cast<std::uint8_t>(1u << (dayOfWeek - 1)) : 0x7F;
+
     char minuteSlotBuf[24];
     char isoBuf[32];
     std::snprintf(
@@ -360,18 +416,20 @@ public:
       if (!sc.active || sc.hourUtc != hourUtc || sc.minuteUtc != minuteUtc) {
         continue;
       }
-      char keyBuf[160];
+      if ((sc.daysOfWeekMask & dayBit) == 0) {
+        continue;
+      }
+      char keyBuf[256];
       std::snprintf(keyBuf, sizeof(keyBuf), "%s:%s:%s", sc.scheduleId.data, sc.slotCode.data, minuteSlotBuf);
       if (wasKeyFired(keyBuf)) {
         continue;
       }
       markKeyFired(keyBuf);
 
-      // Illuminate target compartment LED
-      for (std::size_t s = 0; s < slotCount_; ++s) {
-        if (slots_[s].slotCode.equals(sc.slotCode.data)) {
-          slots_[s].ledActive = true;
-        }
+      CompartmentSlot* slot = findSlotMut(sc.slotCode.data);
+      if (slot) {
+        slot->ledActive = true;
+        slot->lastIdempotencyKey.assign(keyBuf);
       }
 
       TelemetryEvent evt;
@@ -382,7 +440,6 @@ public:
       evt.slotCode = sc.slotCode;
       evt.idempotencyKey.assign(keyBuf);
       evt.timestampIso.assign(isoBuf);
-      activeEventId_ = evt.idempotencyKey;
 
       emitEvent(evt);
       ++triggered;
@@ -391,14 +448,51 @@ public:
   }
 
   void onCompartmentOpened(const char* slotCode, double currentPlatformGrams) {
-    for (std::size_t i = 0; i < slotCount_; ++i) {
-      if (slots_[i].slotCode.equals(slotCode)) {
-        slots_[i].lidOpen = true;
-        activeSlotCode_ = slots_[i].slotCode;
-        stabilizer_.setBaseline(currentPlatformGrams);
-        return;
-      }
+    CompartmentSlot* slot = findSlotMut(slotCode);
+    if (!slot) {
+      return;
     }
+    slot->lidOpen = true;
+    slot->ledActive = false; // Extinguish reminder LED once user opens target compartment
+    slot->awaitingStabilization = false;
+    lastActiveSlotCode_ = slot->slotCode;
+    stabilizer_.setBaseline(currentPlatformGrams);
+  }
+
+  void beginStabilization(const char* slotCode, std::uint32_t nowMs) {
+    CompartmentSlot* slot = findSlotMut(slotCode);
+    if (!slot) {
+      return;
+    }
+    slot->lidOpen = false;
+    slot->awaitingStabilization = true;
+    slot->stabilizationStartMs = nowMs;
+    stabilizer_.resetWindow();
+  }
+
+  /**
+   * Emits DEVICE_OPENED without mass delta if HX711 fails to stabilize within STABILIZATION_TIMEOUT_MS.
+   */
+  bool checkStabilizationTimeout(const char* slotCode, std::uint32_t nowMs, const char* timestampIso) {
+    CompartmentSlot* slot = findSlotMut(slotCode);
+    if (!slot || !slot->awaitingStabilization) {
+      return false;
+    }
+    if ((nowMs - slot->stabilizationStartMs) < limits::STABILIZATION_TIMEOUT_MS) {
+      return false;
+    }
+    slot->awaitingStabilization = false;
+
+    TelemetryEvent evt;
+    evt.kind = EventKind::DEVICE_OPENED;
+    evt.eventId = slot->activeEventId;
+    evt.idempotencyKey = slot->lastIdempotencyKey;
+    evt.compartmentId = slot->compartmentId;
+    evt.slotCode = slot->slotCode;
+    evt.timestampIso.assign(timestampIso);
+    evt.hasMassDelta = false;
+    emitEvent(evt);
+    return true;
   }
 
   /**
@@ -412,26 +506,27 @@ public:
     if (!stab.stabilized) {
       return false;
     }
-    for (std::size_t i = 0; i < slotCount_; ++i) {
-      if (slots_[i].slotCode.equals(slotCode)) {
-        slots_[i].lidOpen = false;
-
-        TelemetryEvent evt;
-        evt.kind = stab.significantRemovalDetected
-                       ? EventKind::MASS_REMOVED_UNCONFIRMED
-                       : EventKind::DEVICE_OPENED;
-        evt.eventId = activeEventId_;
-        evt.compartmentId = slots_[i].compartmentId;
-        evt.slotCode = slots_[i].slotCode;
-        evt.timestampIso.assign(timestampIso);
-        evt.hasMassDelta = true;
-        evt.massDeltaGrams = stab.deltaFromBaselineGrams;
-
-        emitEvent(evt);
-        return true;
-      }
+    CompartmentSlot* slot = findSlotMut(slotCode);
+    if (!slot) {
+      return false;
     }
-    return false;
+    slot->lidOpen = false;
+    slot->awaitingStabilization = false;
+
+    TelemetryEvent evt;
+    evt.kind = stab.significantRemovalDetected
+                   ? EventKind::MASS_REMOVED_UNCONFIRMED
+                   : EventKind::DEVICE_OPENED;
+    evt.eventId = slot->activeEventId;
+    evt.idempotencyKey = slot->lastIdempotencyKey;
+    evt.compartmentId = slot->compartmentId;
+    evt.slotCode = slot->slotCode;
+    evt.timestampIso.assign(timestampIso);
+    evt.hasMassDelta = true;
+    evt.massDeltaGrams = stab.deltaFromBaselineGrams;
+
+    emitEvent(evt);
+    return true;
   }
 
   /**
@@ -442,15 +537,19 @@ public:
       return false;
     }
 
-    // Turn off active reminder LEDs upon explicit manual confirmation
     for (std::size_t i = 0; i < slotCount_; ++i) {
       slots_[i].ledActive = false;
     }
 
+    const CompartmentSlot* targetSlot = findSlot(lastActiveSlotCode_.data);
     TelemetryEvent evt;
     evt.kind = EventKind::MANUAL_CONFIRMED;
-    evt.eventId = activeEventId_;
-    evt.slotCode = activeSlotCode_;
+    evt.slotCode = lastActiveSlotCode_;
+    if (targetSlot) {
+      evt.eventId = targetSlot->activeEventId;
+      evt.idempotencyKey = targetSlot->lastIdempotencyKey;
+      evt.compartmentId = targetSlot->compartmentId;
+    }
     evt.timestampIso.assign(timestampIso);
     evt.confirmationSource.assign("BUTTON");
 
@@ -479,6 +578,12 @@ public:
             }
           }
           break;
+        case CommandKind::SET_API:
+          tlsConfig_.apiBaseUrl = cmd.arg1;
+          break;
+        case CommandKind::SET_TOKEN:
+          tlsConfig_.bearerToken = cmd.arg1;
+          break;
         case CommandKind::TARE:
           stabilizer_.setBaseline(currentPlatformGrams);
           break;
@@ -498,7 +603,17 @@ public:
     if (!wifiConnected_ || !transport_ || !tlsConfig_.isValid()) {
       return 0;
     }
-    return offlineQueue_.flush(transport_);
+    return offlineQueue_.flush([this](const TelemetryEvent& queued) {
+      TelemetryEvent copy = queued;
+      // If event was buffered offline before receiving server UUID, attach latest resolved slot eventId
+      if (copy.eventId.empty() && !copy.slotCode.empty()) {
+        const CompartmentSlot* s = findSlot(copy.slotCode.data);
+        if (s && !s->activeEventId.empty()) {
+          copy.eventId = s->activeEventId;
+        }
+      }
+      return transport_(copy);
+    });
   }
 
   /**
@@ -529,11 +644,13 @@ private:
   void emitEvent(const TelemetryEvent& evt) {
     if (wifiConnected_ && transport_ && tlsConfig_.isValid()) {
       if (offlineQueue_.pendingCount() > 0) {
-        offlineQueue_.flush(transport_);
+        forceFlushOfflineBuffer();
       }
-      if (!transport_(evt)) {
+      const TransportOutcome outcome = transport_(evt);
+      if (outcome == TransportOutcome::RETRYABLE_ERROR) {
         offlineQueue_.enqueue(evt);
       }
+      // Permanent 4xx errors are intentionally not re-queued to avoid infinite retry loops
     } else {
       offlineQueue_.enqueue(evt);
     }
@@ -552,7 +669,6 @@ private:
     if (firedKeyCount_ < limits::MAX_FIRED_KEYS) {
       firedKeys_[firedKeyCount_++].assign(key);
     } else {
-      // Shift oldest key out to keep bounded memory
       for (std::size_t i = 1; i < limits::MAX_FIRED_KEYS; ++i) {
         firedKeys_[i - 1] = firedKeys_[i];
       }
@@ -569,8 +685,7 @@ private:
   FixedString firedKeys_[limits::MAX_FIRED_KEYS] = {};
   std::size_t firedKeyCount_ = 0;
 
-  FixedString activeEventId_;
-  FixedString activeSlotCode_;
+  FixedString lastActiveSlotCode_;
 
   WeightStabilizer stabilizer_;
   FallingEdgeButton confirmButton_;

@@ -19,7 +19,15 @@ enum class CommandKind : std::uint8_t {
   SET_SCHEDULE = 2,
   TARE = 3,
   STATUS = 4,
-  STOP = 5
+  STOP = 5,
+  SET_API = 6,
+  SET_TOKEN = 7
+};
+
+enum class TransportOutcome : std::uint8_t {
+  OK = 0,
+  RETRYABLE_ERROR = 1,
+  PERMANENT_CLIENT_ERROR = 2
 };
 
 struct FixedString {
@@ -49,9 +57,13 @@ struct CompartmentSlot {
   FixedString slotCode;
   FixedString compartmentId;
   FixedString medicationName;
+  FixedString activeEventId;
+  FixedString lastIdempotencyKey;
   double tareMassGrams = 0.0;
   bool lidOpen = false;
   bool ledActive = false;
+  bool awaitingStabilization = false;
+  std::uint32_t stabilizationStartMs = 0;
 };
 
 struct LocalSchedule {
@@ -61,6 +73,8 @@ struct LocalSchedule {
   FixedString slotCode;
   std::uint8_t hourUtc = 8;
   std::uint8_t minuteUtc = 0;
+  // Bitmask for days of week: bit 0 = Mon .. bit 6 = Sun (0x7F = every day)
+  std::uint8_t daysOfWeekMask = 0x7F;
   std::uint16_t gracePeriodMin = limits::DEFAULT_GRACE_PERIOD_MIN;
   bool active = true;
 };

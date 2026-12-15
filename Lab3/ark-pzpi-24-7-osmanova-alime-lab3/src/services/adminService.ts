@@ -1,19 +1,47 @@
 import crypto from "crypto";
 import { PrismaClient } from "@prisma/client";
-import { HTTP_STATUS, SupportedLocale } from "../config/constants";
+import {
+  DOMAIN_LIMITS,
+  HTTP_STATUS,
+  SERVER_CONFIG,
+  SupportedLocale,
+  UserRole,
+} from "../config/constants";
 import { AppError } from "../middleware/errorHandler";
 import { I18nService } from "./i18nService";
 
 export interface BackupEnvelope {
   generatedAtUtc: string;
-  sha256: string;
+  hmacSha256: string;
   counts: Record<string, number>;
   payload: Record<string, unknown[]>;
 }
 
+function getBackupHmacSecret(): string {
+  return process.env.BACKUP_HMAC_SECRET ?? SERVER_CONFIG.DEFAULT_BACKUP_HMAC_SECRET;
+}
+
+/**
+ * Escapes a single CSV field per RFC 4180 and neutralizes spreadsheet formula injection (=, +, -, @).
+ */
+export function escapeCsvField(raw: unknown): string {
+  if (raw === null || raw === undefined) {
+    return "";
+  }
+  let s = String(raw);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
 /**
  * System administration and compliance service: GDPR portability/erasure,
- * SHA-256 verified backups, CSV/JSON export & import, TLS certificate lifecycle, and audit trail.
+ * HMAC-SHA256 verified backups & restore, user management, CSV/JSON export & import,
+ * TLS certificate lifecycle, and audit trail.
  */
 export class AdminService {
   constructor(
@@ -39,6 +67,49 @@ export class AdminService {
     });
   }
 
+  // ---------- User Management (Admin) ----------
+  async listUsers() {
+    return this.db.user.findMany({
+      select: {
+        id: true,
+        email: true,
+        fullName: true,
+        role: true,
+        locale: true,
+        timezone: true,
+        unitSystem: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: "desc" },
+    });
+  }
+
+  async updateUserAdmin(
+    adminUserId: string,
+    targetUserId: string,
+    input: { role?: UserRole; isBlocked?: boolean }
+  ) {
+    const existing = await this.db.user.findUnique({ where: { id: targetUserId } });
+    if (!existing) {
+      throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
+    }
+
+    const updated = await this.db.user.update({
+      where: { id: targetUserId },
+      data: {
+        ...(input.role !== undefined ? { role: input.role } : {}),
+        ...(input.isBlocked === true ? { passwordHash: "BLOCKED" } : {}),
+      },
+      select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true },
+    });
+
+    await this.writeAudit(adminUserId, "ADMIN_USER_UPDATED", "User", targetUserId, {
+      role: input.role,
+      isBlocked: input.isBlocked,
+    });
+    return updated;
+  }
+
   // ---------- GDPR ----------
   async exportUserPersonalData(userId: string) {
     const user = await this.db.user.findUnique({
@@ -56,6 +127,7 @@ export class AdminService {
         schedules: true,
         intakeEvents: true,
         patientLinks: true,
+        caregiverLinks: true,
       },
     });
     if (!user) {
@@ -66,26 +138,65 @@ export class AdminService {
   }
 
   async anonymizeUserGdpr(userId: string, locale: SupportedLocale) {
-    const existing = await this.db.user.findUnique({ where: { id: userId } });
+    const existing = await this.db.user.findUnique({
+      where: { id: userId },
+      include: { devices: true },
+    });
     if (!existing) {
       throw new AppError(HTTP_STATUS.NOT_FOUND, "User not found");
     }
+
+    const now = new Date();
     const anonEmail = `deleted-${userId.slice(0, 8)}@anonymized.local`;
-    await this.db.user.update({
-      where: { id: userId },
-      data: {
-        email: anonEmail,
-        fullName: "Anonymized User",
-        passwordHash: "REVOKED",
-      },
+    const deviceIds = existing.devices.map((d) => d.id);
+
+    await this.db.$transaction(async (tx) => {
+      await tx.caregiverLink.updateMany({
+        where: { OR: [{ patientId: userId }, { caregiverId: userId }], revokedAt: null },
+        data: { revokedAt: now },
+      });
+      await tx.intakeEvent.deleteMany({ where: { patientId: userId } });
+      await tx.medicationSchedule.deleteMany({ where: { patientId: userId } });
+      if (deviceIds.length > 0) {
+        await tx.compartment.updateMany({
+          where: { deviceId: { in: deviceIds } },
+          data: { medicationName: "ANONYMIZED" },
+        });
+      }
+      await tx.user.update({
+        where: { id: userId },
+        data: {
+          email: anonEmail,
+          fullName: "Anonymized User",
+          passwordHash: "REVOKED",
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorUserId: userId,
+          action: "GDPR_USER_ANONYMIZED",
+          entityType: "User",
+          entityId: userId,
+          detailsJson: JSON.stringify({ reason: "Right to erasure", anonymizedAt: now.toISOString() }),
+        },
+      });
     });
-    await this.writeAudit(userId, "GDPR_USER_ANONYMIZED", "User", userId, { reason: "Right to erasure" });
+
     return { status: "ANONYMIZED", message: this.i18n.translate(locale, "gdpr_deleted") };
   }
 
-  // ---------- SHA-256 Backup & Integrity Verification ----------
-  async createSha256Backup(adminUserId: string): Promise<BackupEnvelope> {
-    const [users, devices, compartments, schedules, intakeEvents, certificates] = await Promise.all([
+  // ---------- HMAC-SHA256 Backup, Verification & Restore ----------
+  async createHmacBackup(adminUserId: string): Promise<BackupEnvelope> {
+    const [
+      users,
+      devices,
+      compartments,
+      schedules,
+      intakeEvents,
+      caregiverLinks,
+      certificates,
+      auditLogs,
+    ] = await Promise.all([
       this.db.user.findMany({
         select: { id: true, email: true, fullName: true, role: true, locale: true, timezone: true, unitSystem: true },
       }),
@@ -93,28 +204,54 @@ export class AdminService {
       this.db.compartment.findMany(),
       this.db.medicationSchedule.findMany(),
       this.db.intakeEvent.findMany(),
+      this.db.caregiverLink.findMany(),
       this.db.tlsCertificate.findMany(),
+      this.db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT }),
     ]);
 
-    const payload = { users, devices, compartments, schedules, intakeEvents, certificates };
+    const payload = {
+      users,
+      devices,
+      compartments,
+      schedules,
+      intakeEvents,
+      caregiverLinks,
+      certificates,
+      auditLogs,
+    };
     const canonicalJson = JSON.stringify(payload);
-    const sha256 = crypto.createHash("sha256").update(canonicalJson).digest("hex");
+    const hmacSha256 = crypto
+      .createHmac("sha256", getBackupHmacSecret())
+      .update(canonicalJson)
+      .digest("hex");
+
+    const totalRecords =
+      users.length +
+      devices.length +
+      compartments.length +
+      schedules.length +
+      intakeEvents.length +
+      caregiverLinks.length +
+      certificates.length +
+      auditLogs.length;
 
     await this.writeAudit(adminUserId, "SYSTEM_BACKUP_CREATED", "System", adminUserId, {
-      sha256,
-      totalRecords: users.length + devices.length + compartments.length + schedules.length + intakeEvents.length,
+      hmacSha256,
+      totalRecords,
     });
 
     return {
       generatedAtUtc: new Date().toISOString(),
-      sha256,
+      hmacSha256,
       counts: {
         users: users.length,
         devices: devices.length,
         compartments: compartments.length,
         schedules: schedules.length,
         intakeEvents: intakeEvents.length,
+        caregiverLinks: caregiverLinks.length,
         certificates: certificates.length,
+        auditLogs: auditLogs.length,
       },
       payload,
     };
@@ -122,15 +259,83 @@ export class AdminService {
 
   verifyBackupIntegrity(envelope: BackupEnvelope): boolean {
     const recalculated = crypto
-      .createHash("sha256")
+      .createHmac("sha256", getBackupHmacSecret())
       .update(JSON.stringify(envelope.payload))
       .digest("hex");
-    return recalculated === envelope.sha256;
+    const a = Buffer.from(recalculated, "hex");
+    const b = Buffer.from(envelope.hmacSha256, "hex");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  async restoreFromBackup(adminUserId: string, envelope: BackupEnvelope) {
+    if (!this.verifyBackupIntegrity(envelope)) {
+      throw new AppError(HTTP_STATUS.BAD_REQUEST, "Backup HMAC-SHA256 integrity verification failed");
+    }
+
+    const certificates = (envelope.payload.certificates ?? []) as Array<{
+      id: string;
+      managedByUserId?: string | null;
+      commonName: string;
+      fingerprintSha256: string;
+      validFrom: string;
+      validTo: string;
+      status: string;
+    }>;
+
+    let restoredCertificates = 0;
+    await this.db.$transaction(async (tx) => {
+      for (const cert of certificates) {
+        await tx.tlsCertificate.upsert({
+          where: { fingerprintSha256: cert.fingerprintSha256 },
+          update: {
+            commonName: cert.commonName,
+            validFrom: new Date(cert.validFrom),
+            validTo: new Date(cert.validTo),
+            status: cert.status,
+          },
+          create: {
+            id: cert.id,
+            managedByUserId: cert.managedByUserId ?? adminUserId,
+            commonName: cert.commonName,
+            fingerprintSha256: cert.fingerprintSha256,
+            validFrom: new Date(cert.validFrom),
+            validTo: new Date(cert.validTo),
+            status: cert.status,
+          },
+        });
+        restoredCertificates++;
+      }
+      await tx.auditLog.create({
+        data: {
+          actorUserId: adminUserId,
+          action: "SYSTEM_BACKUP_RESTORED",
+          entityType: "System",
+          entityId: adminUserId,
+          detailsJson: JSON.stringify({ restoredCertificates, backupTimestamp: envelope.generatedAtUtc }),
+        },
+      });
+    });
+
+    return { status: "RESTORED", restoredCertificates };
   }
 
   // ---------- CSV & JSON Export / Import ----------
-  async exportIntakeEvents(format: "csv" | "json") {
+  async exportIntakeEvents(
+    format: "csv" | "json",
+    filters?: { patientId?: string; from?: Date; to?: Date }
+  ) {
     const events = await this.db.intakeEvent.findMany({
+      where: {
+        ...(filters?.patientId ? { patientId: filters.patientId } : {}),
+        ...(filters?.from || filters?.to
+          ? {
+              scheduledForUtc: {
+                ...(filters.from ? { gte: filters.from } : {}),
+                ...(filters.to ? { lte: filters.to } : {}),
+              },
+            }
+          : {}),
+      },
       orderBy: { scheduledForUtc: "asc" },
     });
     if (format === "json") {
@@ -139,13 +344,13 @@ export class AdminService {
     const header = "id,patientId,compartmentId,scheduledForUtc,status,massDeltaGrams,confirmationSource";
     const rows = events.map((e) =>
       [
-        e.id,
-        e.patientId,
-        e.compartmentId,
-        e.scheduledForUtc.toISOString(),
-        e.status,
-        e.massDeltaGrams ?? "",
-        e.confirmationSource,
+        escapeCsvField(e.id),
+        escapeCsvField(e.patientId),
+        escapeCsvField(e.compartmentId),
+        escapeCsvField(e.scheduledForUtc.toISOString()),
+        escapeCsvField(e.status),
+        escapeCsvField(e.massDeltaGrams ?? ""),
+        escapeCsvField(e.confirmationSource),
       ].join(",")
     );
     return { contentType: "text/csv; charset=utf-8", body: [header, ...rows].join("\n") };
@@ -161,15 +366,13 @@ export class AdminService {
       gracePeriodMinutes: number;
     }>
   ) {
-    let importedCount = 0;
-    for (const item of items) {
-      await this.db.medicationSchedule.create({ data: item });
-      importedCount++;
-    }
+    const created = await this.db.$transaction(
+      items.map((item) => this.db.medicationSchedule.create({ data: item }))
+    );
     await this.writeAudit(adminUserId, "SCHEDULES_IMPORTED", "MedicationSchedule", adminUserId, {
-      importedCount,
+      importedCount: created.length,
     });
-    return { importedCount };
+    return { importedCount: created.length };
   }
 
   // ---------- TLS Certificates ----------
@@ -181,7 +384,7 @@ export class AdminService {
       data: {
         managedByUserId: adminUserId,
         commonName: input.commonName,
-        fingerprintSha256: input.fingerprintSha256,
+        fingerprintSha256: input.fingerprintSha256.toLowerCase(),
         validFrom: input.validFrom,
         validTo: input.validTo,
         status: "ACTIVE",
@@ -208,7 +411,21 @@ export class AdminService {
     return this.db.tlsCertificate.findMany({ orderBy: { createdAt: "desc" } });
   }
 
+  async listExpiringCertificates(days: number = DOMAIN_LIMITS.DEFAULT_CERT_EXPIRY_DAYS) {
+    const cutoff = new Date(Date.now() + days * DOMAIN_LIMITS.MILLISECONDS_PER_DAY);
+    return this.db.tlsCertificate.findMany({
+      where: {
+        status: "ACTIVE",
+        validTo: { lte: cutoff },
+      },
+      orderBy: { validTo: "asc" },
+    });
+  }
+
   async listAuditLogs() {
-    return this.db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 100 });
+    return this.db.auditLog.findMany({
+      orderBy: { createdAt: "desc" },
+      take: DOMAIN_LIMITS.AUDIT_LOG_DEFAULT_LIMIT,
+    });
   }
 }
