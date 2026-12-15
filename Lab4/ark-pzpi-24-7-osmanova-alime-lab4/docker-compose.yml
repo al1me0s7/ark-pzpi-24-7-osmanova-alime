@@ -1,0 +1,4 @@
+services:
+  iot-tests:
+    build: .
+    profiles: ["test"]

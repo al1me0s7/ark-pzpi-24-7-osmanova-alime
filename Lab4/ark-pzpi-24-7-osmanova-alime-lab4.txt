@@ -1,0 +1,517 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+Факультет комп'ютерних наук
+Кафедра програмної інженерії
+
+ЗВІТ
+до лабораторної роботи №4
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+на тему: «Розробка IoT-клієнта»
+Проєкт: «Програмна система для контролю прийому ліків» (DoseGuard)
+
+Виконала: ст. гр. ПЗПІ-24-7 Османова А. Д.
+Перевірив: асистент кафедри ПІ Лапшин Д. Ю.
+
+Харків 2026
+
+ЗАВДАННЯ
+Метою лабораторної роботи №4 є розроблення програмного забезпечення IoT-клієнта для програмної системи контролю прийому ліків DoseGuard на платформі ESP32 (мова C++17, середовище апаратної симуляції Wokwi), побудова UML-діаграм прецедентів і діяльності IoT-клієнта, а також автоматизована перевірка локальної математичної обробки даних, офлайн-буферизації та сумісності JSON-контрактів із серверною частиною (ЛР №3).
+
+1 ОПИС ІНЖЕНЕРНИХ РІШЕНЬ
+
+1.1 Апаратна схема та призначення виводів ESP32
+Апаратна частина прототипу розумного органайзера DoseGuard побудована на базі мікроконтролера ESP32 DevKitC v4 та описана у файлі конфігурації симулятора Wokwi (diagram.json). Для забезпечення точності обліку часу без підключення до Wi-Fi та при перебоях живлення використано зовнішній годинник реального часу по шині I2C (сумісний із DS3231/DS1307 за адресою 0x68). Контроль вилучення препаратів реалізовано поєднанням герконів комірок (перемикачі на входах INPUT_PULLUP) і спільної вагової платформи на базі підсилювача тензодатчика HX711.
+Для захисту виводів GPIO мікроконтролера кожен світлодіод індикації активної комірки підключено послідовно через струмообмежувальний резистор номіналом 220 Ом. Фізична кнопка явного підтвердження прийому підключена до землі з внутрішньою підтяжкою (INPUT_PULLUP) і обробляється виключно за спадом фронту сигналу (HIGH -> LOW) із програмним антибрязкотом 50 мс. Розподіл апаратних виводів наведено у таблиці 1.1.
+
+Таблиця 1.1 - Розподіл апаратних виводів ESP32 у прототипі DoseGuard
+Компонент | Контакт ESP32 | Режим / Інтерфейс | Призначення
+Геркон комірки A1 | GPIO 14 | INPUT_PULLUP | Фіксація відкривання і закривання кришки A1
+Геркон комірки A2 | GPIO 27 | INPUT_PULLUP | Фіксація відкривання і закривання кришки A2
+Світлодіод комірки A1 | GPIO 26 | OUTPUT (через 220 Ом) | Візуальне нагадування для слота A1
+Світлодіод комірки A2 | GPIO 25 | OUTPUT (через 220 Ом) | Візуальне нагадування для слота A2
+П'єзозумер | GPIO 33 | OUTPUT (PWM tone) | Звуковий сигнал при спрацюванні слота
+Кнопка підтвердження | GPIO 32 | INPUT_PULLUP (спад) | Явне ручне підтвердження прийому (BUTTON)
+Тензодатчик HX711 | GPIO 18 / 19 | DT / SCK | Вимірювання маси платформи та дельти маси
+Зовнішній RTC-модуль | GPIO 21 / 22 | I2C SDA / SCL (0x68) | Автономний хід UTC-годинника без Wi-Fi
+
+1.2 Архітектура програмного забезпечення та математична обробка даних
+Програмне забезпечення IoT-клієнта побудовано за подієво-орієнтованою архітектурою скінченного автомата (FSM) у модульних заголовкових файлах C++17 без динамічного виділення пам'яті (без операторів new/delete), що повністю виключає витоки пам'яті та фрагментацію купи на мікроконтролері. Усі апаратні піни, пороги та часові інтервали винесено в іменовані константи у файлі include/config.hpp.
+Ключова математична обробка даних предметної області реалізована у класі WeightStabilizer (include/weight_stabilizer.hpp). Щоб виключити хибні спрацювання від натискання руки користувача під час відкривання кришки, контролер фіксує базову масу платформи у момент відкривання геркона, а аналіз дельти запускає лише після закривання кришки. На ковзному вікні з 5 вимірів (STABILIZATION_SAMPLE_COUNT = 5) обчислюються середнє арифметичне, розмах (max - min) і середньоквадратичне відхилення. Вимірювання вважається стабілізованим лише при розмаху не більше 0,05 г; після цього обчислюється дельта маси та перевіряється поріг вилучення 0,10 г. Для надлегких таблеток (< 100 мг) система фіксує подію DEVICE_OPENED без хибного підтвердження.
+У класі PillboxController (include/pillbox_controller.hpp) реалізовано: локальний планувальник за UTC-часом DS3231 із дедуплікацією нагадувань за ключем ідемпотентності (scheduleId:slotCode:YYYY-MM-DDTHH:MM, уніфікованим із серверною частиною ЛР №3); суворе розмежування подій DEVICE_OPENED, MASS_REMOVED_UNCONFIRMED та MANUAL_CONFIRMED (лише за спадом фронту кнопки); зчитування маси у стабілізатор лише при готовності тензодатчика (scale.is_ready()), що виключає підмішування хибних нулів; офлайн-чергу OfflineEventQueue фіксованої ємності 64 події з фоновим перепідключенням Wi-Fi, періодичною довідправкою у простої та примусовим скидом (forceFlushOfflineBuffer) при отриманні команди STOP; потокобезпечну чергу BLE/Serial-команд CommandQueue (критична секція portMUX_TYPE на ESP32 або std::mutex у хостових тестах); HTTPS/TLS-транспорт із перевіркою CA PEM у TlsConfig, заголовком Authorization: Bearer (JWT) та вилученням згенерованого сервером UUID події (event.id) із відповіді POST /intake-events/schedule.
+
+1.3 UML-діаграми IoT-клієнта
+Для формалізації функціональних сценаріїв взаємодії користувачів, апаратних модулів та серверного API розроблено UML-діаграму прецедентів IoT-клієнта (рисунок 1.1). Діаграма охоплює всі вимоги розділу 3.1 документа Vision & Scope: отримання світлозвукових нагадувань, відкривання комірки з обов'язковою стабілізацією дельти маси («include»), ручне підтвердження кнопкою з офлайн-буферизацією та HTTPS-синхронізацією, налаштування комірок і розкладу через BLE/CLI з опціональним таруванням («extend»), а також зупинку сеансу з примусовим скидом накопиченого буфера.
+
+Рисунок 1.1 - UML-діаграма прецедентів IoT-клієнта DoseGuard
+Алгоритм безперервного функціонування мікроконтролера ESP32 подано на UML-діаграмі діяльності з трьома доріжками (рисунок 1.2): «Користувач / Датчики», «Контролер ESP32 (FSM)» та «Офлайн-буфер / HTTPS API». Діаграма відображає повний цикл loop() без передчасного завершення програми мікроконтролера: обробку команд BLE/CLI (включно з примусовим скидом буфера по команді STOP), звірку локального розкладу за DS3231, роздільне опитування герконів/HX711 (scale.is_ready()) і кнопки підтвердження за спадом фронту з окремою гілкою простою [Немає подій], перевірку Wi-Fi та TLS CA перед відправкою JSON-контракту з JWT-авторизацією або буферизацією, а також фонове відновлення зв'язку.
+
+Рисунок 1.2 - UML-діаграма діяльності IoT-клієнта DoseGuard
+
+1.4 Тестування IoT-клієнта та перевірка контрактів
+Для незалежної кросплатформної перевірки бізнес-логіки та налаштування IoT-клієнта розроблено набір автоматизованих модульних тестів на C++17 (tests/iot_tests.cpp) та Docker-конфігурацію (Dockerfile, docker-compose.yml, скрипт run-tests.sh), що компілює код із суворими прапорцями -std=c++17 -Wall -Wextra -Werror -pthread і виконує всі тестові сценарії без залежності від операційної системи. Результати перевірки зведено у таблиці 1.2.
+
+Таблиця 1.2 - Результати автоматизованого тестування IoT-клієнта DoseGuard
+Назва тестового сценарію | Що перевіряється | Результат
+testWeightStabilizationAndHandTouchFiltering | Відхилення нестабільних піків дотику руки, стабілізація 5 вимірів (<= 0,05 г), дельта -0,52 г та поріг < 0,10 г | Пройдено
+testLocalScheduleIdempotency | Спрацювання за DS3231 UTC, 0% дублів нагадувань у межах слота, новий ключ наступної доби | Пройдено
+testSeparatedHardwareAndFallingEdgeConfirmation | Розділення MASS_REMOVED_UNCONFIRMED і MANUAL_CONFIRMED, ігнорування утримання/фронту наростання та антибрязкіт | Пройдено
+testOfflineBufferIdleResendAndStopFlush | Офлайн-буферизація при втраті Wi-Fi, фоновий реконект, довідправка в простої та примусовий flush при STOP | Пройдено
+testThreadSafeBleCommandQueue | Багатопотоковий запис BLE/CLI-команд (SET_SLOT, TARE, STATUS) через std::thread без витоків пам'яті | Пройдено
+testTlsValidationAndLab3JsonContract | Обов'язковість CA PEM для HTTPS, прапорець тестового стенда та точний збіг JSON-контрактів із API ЛР №3 | Пройдено
+
+ВИСНОВКИ
+У ході виконання лабораторної роботи №4 спроєктовано та реалізовано програмне забезпечення IoT-клієнта DoseGuard для мікроконтролера ESP32 (C++17) разом з апаратною схемою для симулятора Wokwi (DS3231/DS1307 RTC, тензодатчик HX711, геркони комірок, світлодіоди через резистори 220 Ом, зумер і фізична кнопка підтвердження за спадом фронту HIGH -> LOW). Реалізовано математичну стабілізацію маси після закривання кришки, локальний планувальник із захистом від дублювання нагадувань, офлайн-буферизацію з фоновою довідправкою та примусовим скидом при STOP, потокобезпечну чергу BLE/CLI-команд і захищений HTTPS/TLS-транспорт. Побудовано UML-діаграми прецедентів і діяльності IoT-клієнта. Усі 6 груп автоматизованих тестів успішно пройдено у контейнеризованому середовищі Docker без попереджень компілятора.
+
+ВИКОРИСТАНІ ДЖЕРЕЛА
+1. Espressif Systems. ESP32 Technical Reference Manual. URL: https://www.espressif.com/ (дата звернення: 15.12.2026).
+2. Wokwi ESP32 Simulation Documentation. URL: https://docs.wokwi.com/ (дата звернення: 15.12.2026).
+3. ISO/IEC 14882:2017 Programming Languages - C++17 Standard. Geneva: ISO, 2017.
+4. OMG Unified Modeling Language (OMG UML), Version 2.5.1. Object Management Group, 2017.
+5. ДСТУ 3008:2015. Інформація та документація. Звіти у сфері науки і техніки. Структура та правила оформлювання. Київ: ДП «УкрНДНЦ», 2016. 26 с.
+
+ДОДАТОК А
+Фрагменти програмного коду IoT-клієнта DoseGuard
+
+А.1 Конфігурація виводів і констант (include/config.hpp)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/include/config.hpp
+001  #pragma once
+002  
+003  #include <cstddef>
+004  #include <cstdint>
+005  
+006  namespace doseguard {
+007  
+008  // Hardware GPIO pin assignments for ESP32 DevKitC v4
+009  namespace pins {
+010  constexpr int REED_SLOT_A1 = 14;
+011  constexpr int REED_SLOT_A2 = 27;
+012  constexpr int LED_SLOT_A1 = 26;   // Wired via 220 Ohm current-limiting resistor
+013  constexpr int LED_SLOT_A2 = 25;   // Wired via 220 Ohm current-limiting resistor
+014  constexpr int BUZZER = 33;
+015  constexpr int CONFIRM_BUTTON = 32; // Active-low INPUT_PULLUP (falling edge HIGH -> LOW)
+016  constexpr int HX711_DT = 18;
+017  constexpr int HX711_SCK = 19;
+018  constexpr int I2C_SDA = 21;        // External RTC (DS3231 / DS1307 compatible 0x68)
+019  constexpr int I2C_SCL = 22;
+020  } // namespace pins
+021  
+022  // Domain and timing thresholds (zero magic numbers)
+023  namespace limits {
+024  constexpr std::size_t MAX_SLOTS = 4;
+025  constexpr std::size_t MAX_SCHEDULES = 16;
+026  constexpr std::size_t MAX_FIRED_KEYS = 32;
+027  constexpr std::size_t MAX_OFFLINE_EVENTS = 64;
+028  constexpr std::size_t MAX_BLE_COMMANDS = 16;
+029  constexpr std::size_t MAX_TEXT_LEN = 64;
+030  
+031  constexpr std::size_t STABILIZATION_SAMPLE_COUNT = 5;
+032  constexpr double STABILIZATION_MAX_SPREAD_GRAMS = 0.05;
+033  constexpr double MASS_DETECTION_THRESHOLD_GRAMS = 0.10;
+034  constexpr double LED_SERIES_RESISTOR_OHMS = 220.0;
+035  
+036  constexpr std::uint32_t BUTTON_DEBOUNCE_MS = 50;
+037  constexpr std::uint32_t WIFI_RECONNECT_INTERVAL_MS = 5000;
+038  constexpr std::uint32_t IDLE_RESEND_INTERVAL_MS = 3000;
+039  constexpr std::uint32_t BUZZER_PULSE_MS = 250;
+040  constexpr std::uint16_t DEFAULT_GRACE_PERIOD_MIN = 15;
+041  } // namespace limits
+042  
+043  // Network and security defaults
+044  namespace net {
+045  constexpr const char* DEFAULT_API_BASE_URL = "https://api.doseguard.local/api/v1";
+046  constexpr bool ALLOW_INSECURE_TESTBED_TLS = false;
+047  constexpr std::uint16_t HTTP_TIMEOUT_MS = 5000;
+048  } // namespace net
+049  
+050  } // namespace doseguard
+
+А.2 Математична стабілізація маси HX711 (include/weight_stabilizer.hpp)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/include/weight_stabilizer.hpp
+001  #pragma once
+002  
+003  #include <cmath>
+004  #include <cstddef>
+005  #include "config.hpp"
+006  
+007  namespace doseguard {
+008  
+009  struct StabilizationResult {
+010    bool stabilized = false;
+011    double meanGrams = 0.0;
+012    double spreadGrams = 0.0;
+013    double stdDevGrams = 0.0;
+014    double deltaFromBaselineGrams = 0.0;
+015    bool significantRemovalDetected = false;
+016  };
+017  
+018  /**
+019   * Computes stabilized mass readings from the HX711 weight platform after lid closure.
+020   * Rejects transient spikes caused by hand contact during compartment opening.
+021   */
+022  class WeightStabilizer {
+023  public:
+024    void setBaseline(double grams) {
+025      baselineGrams_ = grams;
+026      resetWindow();
+027    }
+028  
+029    double baseline() const { return baselineGrams_; }
+030  
+031    void resetWindow() {
+032      count_ = 0;
+033      writeIdx_ = 0;
+034    }
+035  
+036    StabilizationResult pushSample(double readingGrams) {
+037      samples_[writeIdx_] = readingGrams;
+038      writeIdx_ = (writeIdx_ + 1) % limits::STABILIZATION_SAMPLE_COUNT;
+039      if (count_ < limits::STABILIZATION_SAMPLE_COUNT) {
+040        ++count_;
+041      }
+042  
+043      StabilizationResult res;
+044      if (count_ < limits::STABILIZATION_SAMPLE_COUNT) {
+045        res.stabilized = false;
+046        return res;
+047      }
+048  
+049      double minVal = samples_[0];
+050      double maxVal = samples_[0];
+051      double sum = 0.0;
+052      for (std::size_t i = 0; i < limits::STABILIZATION_SAMPLE_COUNT; ++i) {
+053        const double v = samples_[i];
+054        if (v < minVal) minVal = v;
+055        if (v > maxVal) maxVal = v;
+056        sum += v;
+057      }
+058  
+059      const double mean = sum / static_cast<double>(limits::STABILIZATION_SAMPLE_COUNT);
+060      double sqSum = 0.0;
+061      for (std::size_t i = 0; i < limits::STABILIZATION_SAMPLE_COUNT; ++i) {
+062        const double diff = samples_[i] - mean;
+063        sqSum += diff * diff;
+064      }
+065      const double stdDev = std::sqrt(sqSum / static_cast<double>(limits::STABILIZATION_SAMPLE_COUNT));
+066      const double spread = maxVal - minVal;
+067  
+068      res.meanGrams = mean;
+069      res.spreadGrams = spread;
+070      res.stdDevGrams = stdDev;
+071      res.stabilized = (spread <= limits::STABILIZATION_MAX_SPREAD_GRAMS);
+072  
+073      if (res.stabilized) {
+074        res.deltaFromBaselineGrams = mean - baselineGrams_;
+075        // Negative delta of at least MASS_DETECTION_THRESHOLD_GRAMS indicates tablet removal
+076        res.significantRemovalDetected =
+077            (res.deltaFromBaselineGrams <= -limits::MASS_DETECTION_THRESHOLD_GRAMS);
+078      }
+079  
+080      return res;
+081    }
+082  
+083  private:
+084    double baselineGrams_ = 0.0;
+085    double samples_[limits::STABILIZATION_SAMPLE_COUNT] = {};
+086    std::size_t count_ = 0;
+087    std::size_t writeIdx_ = 0;
+088  };
+089  
+090  } // namespace doseguard
+
+А.3 Перевірка TLS-конфігурації (include/tls_transport.hpp)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/include/tls_transport.hpp
+001  #pragma once
+002  
+003  #include <cstring>
+004  #include "config.hpp"
+005  #include "domain_types.hpp"
+006  
+007  namespace doseguard {
+008  
+009  struct TlsConfig {
+010    FixedString apiBaseUrl;
+011    FixedString bearerToken;
+012    const char* rootCaPem = nullptr;
+013    bool allowInsecureTestbed = net::ALLOW_INSECURE_TESTBED_TLS;
+014  
+015    TlsConfig() : apiBaseUrl(net::DEFAULT_API_BASE_URL) {}
+016  
+017    bool hasAuthToken() const { return !bearerToken.empty(); }
+018  
+019    bool isHttpsEndpoint() const {
+020      return std::strncmp(apiBaseUrl.data, "https://", 8) == 0;
+021    }
+022  
+023    /**
+024     * Validates that HTTPS connections supply a CA PEM certificate unless
+025     * the explicit insecure testbed flag is enabled for local simulation.
+026     */
+027    bool isValid() const {
+028      if (apiBaseUrl.empty()) {
+029        return false;
+030      }
+031      if (!isHttpsEndpoint()) {
+032        return allowInsecureTestbed;
+033      }
+034      if (rootCaPem != nullptr && std::strstr(rootCaPem, "BEGIN CERTIFICATE") != nullptr) {
+035        return true;
+036      }
+037      return allowInsecureTestbed;
+038    }
+039  };
+040  
+041  } // namespace doseguard
+
+А.4 Основний цикл та налаштування ESP32 (src/main.cpp)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/src/main.cpp
+001  #include <Arduino.h>
+002  #include <HTTPClient.h>
+003  #include <RTClib.h>
+004  #include <WiFi.h>
+005  #include <WiFiClientSecure.h>
+006  #include <Wire.h>
+007  #include "HX711.h"
+008  
+009  #include "config.hpp"
+010  #include "pillbox_controller.hpp"
+011  
+012  namespace {
+013  
+014  constexpr const char* WIFI_SSID = "Wokwi-GUEST";
+015  constexpr const char* WIFI_PASSWORD = "";
+016  constexpr const char* DEVICE_JWT_TOKEN = "eyJhbGciOiJIUzI1NiJ9.device-demo-token";
+017  constexpr float HX711_CALIBRATION_FACTOR = 420.0f;
+018  
+019  // Example Root CA PEM placeholder (replace with production CA certificate)
+020  constexpr const char* DOSEGUARD_ROOT_CA_PEM =
+021      "-----BEGIN CERTIFICATE-----\n"
+022      "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n"
+023      "-----END CERTIFICATE-----\n";
+024  
+025  RTC_DS1307 rtc;
+026  HX711 scale;
+027  doseguard::PillboxController controller;
+028  
+029  bool prevReedA1Open = false;
+030  bool prevReedA2Open = false;
+031  bool awaitingStabilization = false;
+032  double lastValidGrams = 0.0;
+033  char lastClosedSlot[8] = "A1";
+034  char serialBuf[128] = {};
+035  std::size_t serialIdx = 0;
+036  
+037  void formatUtcIso(const DateTime& dt, char* out, std::size_t outSize) {
+038    std::snprintf(
+039        out,
+040        outSize,
+041        "%04u-%02u-%02uT%02u:%02u:%02u.000Z",
+042        dt.year(),
+043        dt.month(),
+044        dt.day(),
+045        dt.hour(),
+046        dt.minute(),
+047        dt.second());
+048  }
+049  
+050  bool sendEventOverHttps(const doseguard::TelemetryEvent& evt) {
+051    if (WiFi.status() != WL_CONNECTED || !controller.tlsConfig().isValid()) {
+052      return false;
+053    }
+054  
+055    WiFiClientSecure secureClient;
+056    if (controller.tlsConfig().allowInsecureTestbed) {
+057      secureClient.setInsecure();
+058    } else {
+059      secureClient.setCACert(controller.tlsConfig().rootCaPem);
+060    }
+061  
+062    HTTPClient http;
+063    std::string url = controller.tlsConfig().apiBaseUrl.data;
+064    std::string payload;
+065    bool usePatch = false;
+066  
+067    if (evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
+068      url += "/intake-events/schedule";
+069      payload = doseguard::JsonContractSerializer::toSchedulePayload(evt);
+070    } else if (evt.kind == doseguard::EventKind::MANUAL_CONFIRMED) {
+071      url += "/intake-events/";
+072      url += evt.eventId.data;
+073      url += "/confirm";
+074      payload = doseguard::JsonContractSerializer::toConfirmPayload(evt);
+075      usePatch = true;
+076    } else {
+077      url += "/intake-events/";
+078      url += evt.eventId.data;
+079      url += "/telemetry";
+080      payload = doseguard::JsonContractSerializer::toTelemetryPayload(evt);
+081      usePatch = true;
+082    }
+083  
+084    http.setTimeout(doseguard::net::HTTP_TIMEOUT_MS);
+085    if (!http.begin(secureClient, url.c_str())) {
+086      return false;
+087    }
+088    http.addHeader("Content-Type", "application/json");
+089    if (controller.tlsConfig().hasAuthToken()) {
+090      std::string authHeader = "Bearer ";
+091      authHeader += controller.tlsConfig().bearerToken.data;
+092      http.addHeader("Authorization", authHeader.c_str());
+093    }
+094  
+095    const int code = usePatch ? http.PATCH(payload.c_str()) : http.POST(payload.c_str());
+096    if (code >= 200 && code < 300 && evt.kind == doseguard::EventKind::SCHEDULE_TRIGGERED) {
+097      const String respBody = http.getString();
+098      char serverEventId[doseguard::limits::MAX_TEXT_LEN] = {};
+099      if (doseguard::JsonContractSerializer::extractServerEventId(
+100              respBody.c_str(), serverEventId, sizeof(serverEventId))) {
+101        controller.setActiveEventId(serverEventId);
+102      }
+103    }
+104    http.end();
+105    return (code >= 200 && code < 300);
+106  }
+107  
+108  void syncHardwareIndicators() {
+109    const auto* slotA1 = controller.findSlot("A1");
+110    const auto* slotA2 = controller.findSlot("A2");
+111    const bool a1On = slotA1 != nullptr && slotA1->ledActive;
+112    const bool a2On = slotA2 != nullptr && slotA2->ledActive;
+113  
+114    digitalWrite(doseguard::pins::LED_SLOT_A1, a1On ? HIGH : LOW);
+115    digitalWrite(doseguard::pins::LED_SLOT_A2, a2On ? HIGH : LOW);
+116    if (a1On || a2On) {
+117      tone(doseguard::pins::BUZZER, 2000, doseguard::limits::BUZZER_PULSE_MS);
+118    }
+119  }
+120  
+121  void pollSerialCliBridge() {
+122    while (Serial.available() > 0) {
+123      const char c = static_cast<char>(Serial.read());
+124      if (c == '\n' || c == '\r') {
+125        if (serialIdx > 0) {
+126          serialBuf[serialIdx] = '\0';
+127          const doseguard::BleCommand cmd = doseguard::parseCliCommand(serialBuf);
+128          if (cmd.kind != doseguard::CommandKind::NONE) {
+129            controller.commandQueue().push(cmd);
+130          }
+131          serialIdx = 0;
+132        }
+133      } else if (serialIdx + 1 < sizeof(serialBuf)) {
+134        serialBuf[serialIdx++] = c;
+135      }
+136    }
+137  }
+138  
+139  } // namespace
+140  
+141  void setup() {
+142    Serial.begin(115200);
+143    Wire.begin(doseguard::pins::I2C_SDA, doseguard::pins::I2C_SCL);
+144  
+145    pinMode(doseguard::pins::REED_SLOT_A1, INPUT_PULLUP);
+146    pinMode(doseguard::pins::REED_SLOT_A2, INPUT_PULLUP);
+147    pinMode(doseguard::pins::CONFIRM_BUTTON, INPUT_PULLUP);
+148    pinMode(doseguard::pins::LED_SLOT_A1, OUTPUT);
+149    pinMode(doseguard::pins::LED_SLOT_A2, OUTPUT);
+150    pinMode(doseguard::pins::BUZZER, OUTPUT);
+151  
+152    rtc.begin();
+153    scale.begin(doseguard::pins::HX711_DT, doseguard::pins::HX711_SCK);
+154    scale.set_scale(HX711_CALIBRATION_FACTOR);
+155    scale.tare();
+156  
+157    controller.configureSlot("A1", "comp-a1", "Vitamin D3", 10.0);
+158    controller.configureSlot("A2", "comp-a2", "Magnesium B6", 12.4);
+159  
+160    doseguard::LocalSchedule morning;
+161    morning.scheduleId.assign("sched-morning-a1");
+162    morning.compartmentId.assign("comp-a1");
+163    morning.patientId.assign("patient-01");
+164    morning.slotCode.assign("A1");
+165    morning.hourUtc = 8;
+166    morning.minuteUtc = 0;
+167    controller.addSchedule(morning);
+168  
+169    controller.tlsConfig().rootCaPem = DOSEGUARD_ROOT_CA_PEM;
+170    controller.tlsConfig().bearerToken.assign(DEVICE_JWT_TOKEN);
+171    controller.tlsConfig().allowInsecureTestbed = doseguard::net::ALLOW_INSECURE_TESTBED_TLS;
+172    controller.setTransport(sendEventOverHttps);
+173  
+174    WiFi.mode(WIFI_STA);
+175    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+176    Serial.println("[DoseGuard] ESP32 smart pillbox initialized.");
+177  }
+178  
+179  void loop() {
+180    const std::uint32_t nowMs = millis();
+181    const DateTime dt = rtc.now();
+182    char isoNow[32];
+183    formatUtcIso(dt, isoNow, sizeof(isoNow));
+184  
+185    const bool scaleReady = scale.is_ready();
+186    if (scaleReady) {
+187      lastValidGrams = static_cast<double>(scale.get_units(1));
+188    }
+189  
+190    // 1. Drain BLE / Serial CLI commands safely (STOP triggers forced offline buffer flush)
+191    pollSerialCliBridge();
+192    controller.processPendingCommands(lastValidGrams);
+193  
+194    // 2. Maintain Wi-Fi connection in background and flush buffered events during idle
+195    controller.setWifiConnected(WiFi.status() == WL_CONNECTED);
+196    controller.tickMaintenance(nowMs, []() {
+197      WiFi.reconnect();
+198      return WiFi.status() == WL_CONNECTED;
+199    });
+200  
+201    if (controller.isSessionStopped()) {
+202      delay(50);
+203      return;
+204    }
+205  
+206    // 3. Evaluate local DS3231 schedule with idempotency deduplication
+207    if (controller.evaluateLocalSchedule(dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute()) > 0) {
+208      syncHardwareIndicators();
+209    }
+210  
+211    // 4. Read reed switches (HIGH = lid opened, LOW = lid closed with magnet)
+212    const bool reedA1Open = (digitalRead(doseguard::pins::REED_SLOT_A1) == HIGH);
+213    const bool reedA2Open = (digitalRead(doseguard::pins::REED_SLOT_A2) == HIGH);
+214  
+215    if (reedA1Open && !prevReedA1Open) {
+216      controller.onCompartmentOpened("A1", lastValidGrams);
+217    } else if (!reedA1Open && prevReedA1Open) {
+218      awaitingStabilization = true;
+219      std::strncpy(lastClosedSlot, "A1", sizeof(lastClosedSlot) - 1);
+220      controller.stabilizer().resetWindow();
+221    }
+222  
+223    if (reedA2Open && !prevReedA2Open) {
+224      controller.onCompartmentOpened("A2", lastValidGrams);
+225    } else if (!reedA2Open && prevReedA2Open) {
+226      awaitingStabilization = true;
+227      std::strncpy(lastClosedSlot, "A2", sizeof(lastClosedSlot) - 1);
+228      controller.stabilizer().resetWindow();
+229    }
+230  
+231    prevReedA1Open = reedA1Open;
+232    prevReedA2Open = reedA2Open;
+233  
+234    // 5. Stabilize HX711 weight reading ONLY when scale.is_ready() is true (never feed synthetic 0.0)
+235    if (awaitingStabilization && scaleReady) {
+236      const auto stab = controller.stabilizer().pushSample(lastValidGrams);
+237      if (stab.stabilized) {
+238        controller.onCompartmentClosedWithStabilizedMass(lastClosedSlot, stab, isoNow);
+239        awaitingStabilization = false;
+240      }
+241    }
+242  
+243    // 6. Process explicit manual confirmation button strictly on falling edge (HIGH -> LOW)
+244    const bool btnHigh = (digitalRead(doseguard::pins::CONFIRM_BUTTON) == HIGH);
+245    if (controller.onConfirmButtonSample(btnHigh, nowMs, isoNow)) {
+246      syncHardwareIndicators();
+247      Serial.println("[DoseGuard] Manual intake confirmed via physical button.");
+248    }
+249  
+250    delay(20);
+251  }
