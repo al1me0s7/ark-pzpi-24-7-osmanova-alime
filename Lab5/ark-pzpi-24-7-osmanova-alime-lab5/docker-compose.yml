@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-doseguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-doseguard_prod}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-doseguard} -d ${POSTGRES_DB:-doseguard_prod}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    build:
+      context: ../../Lab3/ark-pzpi-24-7-osmanova-alime-lab3
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "3000"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      BACKUP_HMAC_SECRET: ${BACKUP_HMAC_SECRET:?BACKUP_HMAC_SECRET is required}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-doseguard}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-doseguard_prod}?schema=public
+    ports:
+      - "${API_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/v1/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  e2e-runner:
+    build:
+      context: ../..
+      dockerfile: Lab5/ark-pzpi-24-7-osmanova-alime-lab5/Dockerfile.e2e
+    profiles: ["test"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      API_BASE_URL: http://backend:3000/api/v1
+      DATABASE_URL: postgresql://${POSTGRES_USER:-doseguard}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-doseguard_prod}
+
+volumes:
+  pgdata:

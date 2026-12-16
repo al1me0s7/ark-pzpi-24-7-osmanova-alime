@@ -1,0 +1,13 @@
+FROM node:22-alpine
+
+RUN apk add --no-cache g++ musl-dev postgresql16-client
+
+WORKDIR /app
+
+COPY Lab4/ark-pzpi-24-7-osmanova-alime-lab4/include ./include
+COPY Lab5/ark-pzpi-24-7-osmanova-alime-lab5/iot_contract_cli.cpp ./iot_contract_cli.cpp
+COPY Lab5/ark-pzpi-24-7-osmanova-alime-lab5/e2e_runner.mjs ./e2e_runner.mjs
+
+RUN g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iinclude iot_contract_cli.cpp -o /app/iot_contract_cli
+
+CMD ["node", "/app/e2e_runner.mjs"]

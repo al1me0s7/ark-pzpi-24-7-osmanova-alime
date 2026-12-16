@@ -1,0 +1,258 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+Факультет комп'ютерних наук
+Кафедра програмної інженерії
+
+ЗВІТ
+до лабораторної роботи №5
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+на тему: «Розгортання програмної системи та демонстрація її роботи»
+Проєкт: «Програмна система для контролю прийому ліків» (DoseGuard)
+
+Виконала: ст. гр. ПЗПІ-24-7 Османова А. Д.
+Перевірив: асистент кафедри ПІ Лапшин Д. Ю.
+
+Харків 2026
+
+ЗАВДАННЯ
+Метою лабораторної роботи №5 є контейнеризоване розгортання реалізованої програмної системи контролю прийому ліків DoseGuard (реляційна СУБД PostgreSQL 16, серверний REST API на Node.js/TypeScript/Express/Prisma та IoT-клієнт ESP32 на C++17), перевірка наскрізної інтеграції компонентів у реальному мережевому оточенні Docker, а також створення кросплатформних скриптів відтворення всіх тестових сценаріїв для macOS, Linux та Windows.
+
+1 АРХІТЕКТУРА РОЗГОРТАННЯ ТА КОНФІГУРАЦІЯ
+
+1.1 Контейнеризація сервісів у Docker Compose
+Для відтворюваного та незалежного від операційної системи розгортання системи DoseGuard створено конфігурацію Docker Compose (Lab5/ark-pzpi-24-7-osmanova-alime-lab5/docker-compose.yml), яка об'єднує три сервіси в ізольованій внутрішній мережі Docker із контролем готовності (healthcheck). Склад розгорнутого комплексу наведено у таблиці 1.1.
+
+Таблиця 1.1 - Компоненти розгорнутої системи DoseGuard у Docker Compose
+Сервіс | Образ / Збірка | Порт / Залежності | Призначення
+postgres | postgres:16-alpine | 5432 (внутрішній), healthcheck pg_isready | Реляційна БД для 8 таблиць схеми Prisma
+backend | Dockerfile (Lab 3, Node.js 22 Alpine) | 3000:3000, залежить від postgres (healthy) | Серверний REST API, Prisma db push, JWT/RBAC, адміністрування
+e2e-runner | Dockerfile.e2e (Node.js 22 + g++ C++17 + psql) | Профіль test, залежить від backend (healthy) | Наскрізна перевірка взаємодії C++17 IoT-клієнта та живого API
+Конфігурація параметрів підключення винесена в обов'язкові змінні середовища без захардкоджених секретів за замовчуванням (${POSTGRES_PASSWORD:?}, ${JWT_SECRET:?}, ${BACKUP_HMAC_SECRET:?}) із шаблоном .env.example, а для збереження даних СУБД між перезапусками контейнерів підключено іменований том pgdata. Під час старту контейнера backend синхронізує схему бази даних через Prisma і запускає сервер Node.js із захисними HTTP-заголовками (securityHeaders) та rate-limit на /auth/login. Локальне розгортання Docker Compose працює по HTTP на порту 3000 (для промислового середовища передбачено термінацію TLS на зворотному проксі перед контейнером backend).
+
+1.2 Кросплатформний оркестратор тестових сценаріїв
+Для незалежного відтворення всіх лабораторних робіт на macOS, Linux та Windows у каталозі ЛР №5 (Lab5/ark-pzpi-24-7-osmanova-alime-lab5/) розміщено скрипт run-all-tests.sh (формат LF, права виконання +x) та PowerShell-еквівалент run-all-tests.ps1. Однією командою ./Lab5/ark-pzpi-24-7-osmanova-alime-lab5/run-all-tests.sh виконується послідовна ізольована перевірка ЛР №2 (PostgreSQL 16 + REST API), ЛР №3 (бізнес-логіка, RBAC, i18n, GDPR, бекапи), ЛР №4 (компіляція C++17 із -Wall -Wextra -Werror та 6 груп модульних тестів IoT) і ЛР №5 (жива наскрізна інтеграція C++17 IoT-клієнта із розгорнутим сервером). Також підтримується вибірковий запуск окремої роботи (параметр lab2, lab3, lab4 або lab5).
+
+2 ПЕРЕВІРКА ПРАЦЕЗДАТНОСТІ РОЗГОРНУТОЇ СИСТЕМИ
+Для відтворюваної перевірки контрактів між IoT-логікою та розгорнутим сервером контейнер e2e-runner компілює реальні заголовкові файли контролера з ЛР №4 (include/pillbox_controller.hpp та include/weight_stabilizer.hpp) у нативну консольну утиліту iot_contract_cli (замість прямого запуску прошивки ESP32 у Wokwi, що дозволяє автоматизовано виконувати E2E-прогін без зовнішнього тунелю). Сценарій e2e_runner.mjs генерує JSON-повідомлення через iot_contract_cli, надсилає їх по HTTP на живий контейнер http://backend:3000/api/v1 та вилучає згенерований сервером UUID події (event.id) через JsonContractSerializer::extractServerEventId. Результати перевірки подано у таблиці 2.1.
+
+Таблиця 2.1 - Результати наскрізної перевірки розгорнутої системи DoseGuard (ЛР №5)
+Етап перевірки | Перевірена функціональність (розділ 2.2 Vision & Scope) | Статус
+1. Здоров'я та i18n | GET /health (200 ok), GET /i18n/preview (UK/EN, METRIC / IMPERIAL imp fl oz / US us fl oz) | Пройдено
+2. JWT та RBAC | Блокування самореєстрації ADMIN (400), вхід ADMIN, відмова 401 без токена та 403 для пацієнта | Пройдено
+3. Наскрізна взаємодія IoT <-> API | Нативний C++17 iot_contract_cli -> POST /schedule (201, дубль 200), extractServerEventId, HX711 -0,52 г -> UNCONFIRMED, кнопка -> CONFIRMED | Пройдено
+4. Аналітика та LLM | GET /patients/:id/adherence опікуном (100%, HIGH), LLM UK-пояснення (200) та блокування зміни дози (400) | Пройдено
+5. Адміністрування та GDPR | HMAC-SHA256 бекап і відновлення (/admin/restore), CSV, відкликання TLS, аудит, GDPR-експорт і анонімізація | Пройдено
+
+2.1 Порядок локального запуску розгорнутої системи
+Для розгортання системи у робочому режимі достатньо виконати команду docker compose up --build у каталозі Lab5/ark-pzpi-24-7-osmanova-alime-lab5. Після проходження перевірки готовності PostgreSQL 16 серверний API стає доступним на http://localhost:3000/api/v1/health. Для апаратної симуляції мікроконтролера ESP32 у Wokwi використовується конфігурація Lab4/ark-pzpi-24-7-osmanova-alime-lab4/diagram.json та wokwi.toml.
+
+ВИСНОВКИ
+У ході виконання лабораторної роботи №5 виконано повне контейнеризоване розгортання програмної системи DoseGuard за допомогою Docker та Docker Compose (PostgreSQL 16, серверна частина на Node.js/TypeScript/Express/Prisma та тестовий міст C++17 IoT-клієнта). Наскрізним інтеграційним тестуванням у живому Docker-оточенні підтверджено коректну роботу всіх вимог розділу 2.2 Vision & Scope: автентифікації JWT і RBAC, ідемпотентного планування нагадувань без дублів, трирівневої моделі подій (розклад, телеметрія HX711, ручне підтвердження кнопкою), аналітики прихильності, безпечного LLM-модуля, локалізації UK/EN, резервного копіювання HMAC-SHA256, керування TLS-сертифікатами та процедур GDPR. Створено кросплатформні скрипти run-all-tests.sh і run-all-tests.ps1 у каталозі ЛР №5 для відтворення перевірок усіх лабораторних робіт на macOS, Linux та Windows.
+
+ВИКОРИСТАНІ ДЖЕРЕЛА
+1. Docker Compose Specification. URL: https://docs.docker.com/compose/ (дата звернення: 15.12.2026).
+2. PostgreSQL 16 Official Documentation. URL: https://www.postgresql.org/docs/16/ (дата звернення: 15.12.2026).
+3. Prisma ORM Deployment Guide. URL: https://www.prisma.io/docs/orm/prisma-client/deployment (дата звернення: 15.12.2026).
+4. ДСТУ 3008:2015. Інформація та документація. Звіти у сфері науки і техніки. Структура та правила оформлювання. Київ: ДП «УкрНДНЦ», 2016. 26 с.
+
+ДОДАТОК А
+Конфігурація розгортання та скрипти перевірки DoseGuard
+
+А.1 Конфігурація розгортання (Lab5/.../docker-compose.yml)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab5/ark-pzpi-24-7-osmanova-alime-lab5/docker-compose.yml
+001  services:
+002    postgres:
+003      image: postgres:16-alpine
+004      environment:
+005        POSTGRES_USER: ${POSTGRES_USER:-doseguard}
+006        POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+007        POSTGRES_DB: ${POSTGRES_DB:-doseguard_prod}
+008      volumes:
+009        - pgdata:/var/lib/postgresql/data
+010      healthcheck:
+011        test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-doseguard} -d ${POSTGRES_DB:-doseguard_prod}"]
+012        interval: 3s
+013        timeout: 3s
+014        retries: 15
+015  
+016    backend:
+017      build:
+018        context: ../../Lab3/ark-pzpi-24-7-osmanova-alime-lab3
+019        dockerfile: Dockerfile
+020      depends_on:
+021        postgres:
+022          condition: service_healthy
+023      environment:
+024        PORT: "3000"
+025        JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+026        BACKUP_HMAC_SECRET: ${BACKUP_HMAC_SECRET:?BACKUP_HMAC_SECRET is required}
+027        DATABASE_URL: postgresql://${POSTGRES_USER:-doseguard}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-doseguard_prod}?schema=public
+028      ports:
+029        - "${API_PORT:-3000}:3000"
+030      healthcheck:
+031        test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/v1/health || exit 1"]
+032        interval: 3s
+033        timeout: 3s
+034        retries: 20
+035  
+036    e2e-runner:
+037      build:
+038        context: ../..
+039        dockerfile: Lab5/ark-pzpi-24-7-osmanova-alime-lab5/Dockerfile.e2e
+040      profiles: ["test"]
+041      depends_on:
+042        backend:
+043          condition: service_healthy
+044      environment:
+045        API_BASE_URL: http://backend:3000/api/v1
+046        DATABASE_URL: postgresql://${POSTGRES_USER:-doseguard}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-doseguard_prod}
+047  
+048  volumes:
+049    pgdata:
+
+А.2 Образ наскрізного тестування (Lab5/.../Dockerfile.e2e)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab5/ark-pzpi-24-7-osmanova-alime-lab5/Dockerfile.e2e
+001  FROM node:22-alpine
+002  
+003  RUN apk add --no-cache g++ musl-dev postgresql16-client
+004  
+005  WORKDIR /app
+006  
+007  COPY Lab4/ark-pzpi-24-7-osmanova-alime-lab4/include ./include
+008  COPY Lab5/ark-pzpi-24-7-osmanova-alime-lab5/iot_contract_cli.cpp ./iot_contract_cli.cpp
+009  COPY Lab5/ark-pzpi-24-7-osmanova-alime-lab5/e2e_runner.mjs ./e2e_runner.mjs
+010  
+011  RUN g++ -std=c++17 -Wall -Wextra -Werror -pthread -Iinclude iot_contract_cli.cpp -o /app/iot_contract_cli
+012  
+013  CMD ["node", "/app/e2e_runner.mjs"]
+
+А.3 Нативний C++17 IoT-міст (Lab5/.../iot_contract_cli.cpp)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab5/ark-pzpi-24-7-osmanova-alime-lab5/iot_contract_cli.cpp
+001  #include <cassert>
+002  #include <iostream>
+003  #include <string>
+004  
+005  #include "pillbox_controller.hpp"
+006  
+007  using namespace doseguard;
+008  
+009  /**
+010   * Native C++17 CLI bridge compiling the real Lab 4 PillboxController and WeightStabilizer
+011   * so Lab 5 E2E tests send authentic IoT-generated JSON payloads to the live backend.
+012   */
+013  int main(int argc, char* argv[]) {
+014    if (argc < 2) {
+015      std::cerr << "Usage: iot_contract_cli <schedule|telemetry|confirm|extract-id> [args...]\n";
+016      return 2;
+017    }
+018  
+019    const std::string mode = argv[1];
+020  
+021    if (mode == "schedule" && argc >= 7) {
+022      PillboxController ctrl;
+023      ctrl.tlsConfig().allowInsecureTestbed = true;
+024      ctrl.setWifiConnected(true);
+025      ctrl.configureSlot(argv[5], argv[3], "Vitamin D3", 10.0);
+026  
+027      TelemetryEvent evt;
+028      evt.kind = EventKind::SCHEDULE_TRIGGERED;
+029      evt.scheduleId.assign(argv[2]);
+030      evt.compartmentId.assign(argv[3]);
+031      evt.patientId.assign(argv[4]);
+032      evt.slotCode.assign(argv[5]);
+033      evt.timestampIso.assign(argv[6]);
+034  
+035      std::cout << JsonContractSerializer::toSchedulePayload(evt) << "\n";
+036      return 0;
+037    }
+038  
+039    if (mode == "telemetry" && argc >= 4) {
+040      WeightStabilizer stab;
+041      stab.setBaseline(50.00);
+042      StabilizationResult res;
+043      const double target = std::stod(argv[3]);
+044      for (int i = 0; i < 5; ++i) {
+045        res = stab.pushSample(target);
+046      }
+047      assert(res.stabilized);
+048  
+049      TelemetryEvent evt;
+050      evt.timestampIso.assign(argv[2]);
+051      evt.hasMassDelta = true;
+052      evt.massDeltaGrams = res.deltaFromBaselineGrams;
+053      std::cout << JsonContractSerializer::toTelemetryPayload(evt) << "\n";
+054      return 0;
+055    }
+056  
+057    if (mode == "confirm" && argc >= 3) {
+058      FallingEdgeButton btn;
+059      assert(!btn.update(true, 100));
+060      assert(btn.update(false, 200));
+061  
+062      TelemetryEvent evt;
+063      evt.timestampIso.assign(argv[2]);
+064      evt.confirmationSource.assign("BUTTON");
+065      std::cout << JsonContractSerializer::toConfirmPayload(evt) << "\n";
+066      return 0;
+067    }
+068  
+069    if (mode == "extract-id" && argc >= 3) {
+070      char idBuf[limits::MAX_TEXT_LEN] = {};
+071      if (!JsonContractSerializer::extractServerEventId(argv[2], idBuf, sizeof(idBuf))) {
+072        return 1;
+073      }
+074      std::cout << idBuf << "\n";
+075      return 0;
+076    }
+077  
+078    std::cerr << "Invalid arguments\n";
+079    return 2;
+080  }
+
+А.4 Кросплатформний оркестратор тестів (Lab5/.../run-all-tests.sh)
+Посилання у репозиторії: https://github.com/al1me0s7/ark-pzpi-24-7-osmanova-alime/blob/main/Lab5/ark-pzpi-24-7-osmanova-alime-lab5/run-all-tests.sh
+001  #!/usr/bin/env bash
+002  set -euo pipefail
+003  
+004  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+005  ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+006  TARGET="${1:-all}"
+007  
+008  run_lab() {
+009    local name="$1"
+010    local script_path="$2"
+011    echo ""
+012    echo "============================================================"
+013    echo "Running ${name}..."
+014    echo "============================================================"
+015    bash "${script_path}"
+016  }
+017  
+018  case "${TARGET}" in
+019    lab2)
+020      run_lab "Lab 2 (PostgreSQL 16 + REST API)" "${ROOT_DIR}/Lab2/ark-pzpi-24-7-osmanova-alime-lab2/run-tests.sh"
+021      ;;
+022    lab3)
+023      run_lab "Lab 3 (Business Logic + Admin + RBAC + GDPR)" "${ROOT_DIR}/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/run-tests.sh"
+024      ;;
+025    lab4)
+026      run_lab "Lab 4 (ESP32 IoT C++17 Client)" "${ROOT_DIR}/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/run-tests.sh"
+027      ;;
+028    lab5)
+029      run_lab "Lab 5 (Full-Stack Deployment + Live IoT-to-Server E2E)" "${ROOT_DIR}/Lab5/ark-pzpi-24-7-osmanova-alime-lab5/run-tests.sh"
+030      ;;
+031    all)
+032      run_lab "Lab 2 (PostgreSQL 16 + REST API)" "${ROOT_DIR}/Lab2/ark-pzpi-24-7-osmanova-alime-lab2/run-tests.sh"
+033      run_lab "Lab 3 (Business Logic + Admin + RBAC + GDPR)" "${ROOT_DIR}/Lab3/ark-pzpi-24-7-osmanova-alime-lab3/run-tests.sh"
+034      run_lab "Lab 4 (ESP32 IoT C++17 Client)" "${ROOT_DIR}/Lab4/ark-pzpi-24-7-osmanova-alime-lab4/run-tests.sh"
+035      run_lab "Lab 5 (Full-Stack Deployment + Live IoT-to-Server E2E)" "${ROOT_DIR}/Lab5/ark-pzpi-24-7-osmanova-alime-lab5/run-tests.sh"
+036      echo ""
+037      echo "============================================================"
+038      echo "ALL DOSEGUARD TEST SUITES (LAB 2, LAB 3, LAB 4, LAB 5) PASSED"
+039      echo "============================================================"
+040      ;;
+041    *)
+042      echo "Usage: ./run-all-tests.sh [all|lab2|lab3|lab4|lab5]" >&2
+043      exit 2
+044      ;;
+045  esac
